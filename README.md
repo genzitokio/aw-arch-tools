@@ -10,7 +10,7 @@ for personal time tracking on Linux. Extracted from a private tracking setup;
 | [`watchers/aw-watcher-afk-input`](watchers/aw-watcher-afk-input/) | AFK watcher reading `/dev/input` via evdev — immune to Wayland idle-inhibitor lies (browser playing audio keeps `ext-idle-notify` awake forever; real keyboards/mice don't lie). |
 | [`validate-buckets`](validate-buckets/) | Contract validator for your AW buckets: envelope fields, payload schema, enum values, liveness. Exit-code friendly for health-check timers. |
 | [`daily`](daily/) | Terminal daily report: proportional per-second time accounting, chronological timeline, project attribution, distraction classification, git-commit + Claude Code intent lines. Ships with a Claude Code skill. |
-| [`patches`](patches/) | Four fixes for [thatmike1/aw-watcher-git](https://github.com/thatmike1/aw-watcher-git) applied into its pipx venv. |
+| [`patches`](patches/) | Five fixes (across three diffs) for [thatmike1/aw-watcher-git](https://github.com/thatmike1/aw-watcher-git), applied into its pipx venv. |
 
 ## Requirements
 
