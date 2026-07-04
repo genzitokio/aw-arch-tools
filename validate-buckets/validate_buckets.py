@@ -127,7 +127,8 @@ def validate(bucket: str, schema: dict, limit: int) -> tuple[list[str], float | 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--last", type=int, default=50)
+    ap.add_argument("--last", type=lambda v: max(1, int(v)), default=50,
+                    metavar="N", help="events to sample per bucket (min 1)")
     ap.add_argument("--exit-nonzero", action="store_true")
     args = ap.parse_args()
 

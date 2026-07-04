@@ -358,6 +358,25 @@ def process_new_timestamps(client: ActivityWatchClient, entry: dict,
         entry["last_ts"] = iso(last_ts) if last_ts else None
 
 
+def acquire_live_lock():
+    """Exclusive lock so two live instances never run at once.
+
+    Two writers would share the offsets state and both insert events for new
+    sessions — duplicates. systemd already guarantees a single unit, but a
+    manual foreground run next to the service must fail fast instead.
+    Returns the held file object (kept open for the process lifetime).
+    """
+    import fcntl
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_file = (STATE_DIR / "live.lock").open("w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log.error("another live instance holds %s — exiting", lock_file.name)
+        sys.exit(1)
+    return lock_file
+
+
 def run_live(client: ActivityWatchClient) -> None:
     """Poll LIVE_ROOTS forever, folding new JSONL lines into bucket events.
 
@@ -899,6 +918,7 @@ def main() -> int:
         run_backfill(client, dry_run=args.dry_run)
         return 0
 
+    _lock = acquire_live_lock()  # noqa: F841 — held for process lifetime
     with client:
         run_live(client)
     return 0

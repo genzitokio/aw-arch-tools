@@ -1427,7 +1427,10 @@ def main() -> int:
      DISTRACTION_APP_WHITELIST, CHROME_HOST_PROJECT) = load_categories_config()
 
     if args.date:
-        day = date.fromisoformat(args.date)
+        try:
+            day = date.fromisoformat(args.date)
+        except ValueError as e:
+            ap.error(f"--date: {e} (expected YYYY-MM-DD)")
     else:
         day = datetime.now(LOCAL_TZ).date()
 
