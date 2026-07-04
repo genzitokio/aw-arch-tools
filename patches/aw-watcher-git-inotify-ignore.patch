@@ -1,0 +1,77 @@
+--- a/watcher.py
++++ b/watcher.py
+@@ -1,5 +1,6 @@
+ """core watcher - monitors filesystem changes and sends heartbeats to ActivityWatch."""
+ 
++import errno
+ import logging
+ import os
+ import signal
+@@ -108,6 +109,59 @@
+             return events
+ 
+ 
++def _install_inotify_ignore_filter(ignore_dirs: list[str]) -> None:
++    """Prevent inotify watches on ignored subtrees (node_modules, .venv, ...).
++
++    watchdog's recursive schedule() puts a kernel watch on EVERY directory of
++    the tree before any event filtering happens — across the watched repos
++    that was ~43k watches, and every npm/vite/uv write storm woke the process
++    just to discard the events by name in _should_ignore. Pruning at
++    watch-creation time keeps the kernel from watching those subtrees at all.
++
++    Two chokepoints inside watchdog.observers.inotify_c.Inotify:
++      - _add_dir_watch's os.walk — pruned in-place via dirnames[:] (covers the
++        initial tree walk and trees created at runtime);
++      - _add_watch — raises OSError for ignored basenames; both runtime
++        callers (the IN_CREATE handler and the mkdir -p simulation in
++        read_events) already swallow OSError.
++    .git is deliberately NOT pruned — branch-change detection watches it.
++
++    No-op on platforms without inotify (macOS/BSD observers walk differently).
++    """
++    try:
++        from watchdog.observers import inotify_c
++    except ImportError:
++        return
++
++    ignored = {d.encode() for d in ignore_dirs if d and d != ".git"}
++    if not ignored:
++        return
++
++    orig_add_watch = inotify_c.Inotify._add_watch
++
++    def add_dir_watch(self, path: bytes, mask: int, *, recursive: bool) -> None:
++        if not os.path.isdir(path):
++            raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
++        orig_add_watch(self, path, mask)
++        if recursive:
++            for root, dirnames, _ in os.walk(path):
++                dirnames[:] = [d for d in dirnames if d not in ignored]
++                for dirname in dirnames:
++                    full_path = os.path.join(root, dirname)
++                    if os.path.islink(full_path):
++                        continue
++                    orig_add_watch(self, full_path, mask)
++
++    def add_watch(self, path: bytes, mask: int) -> int:
++        if os.path.basename(path) in ignored:
++            raise OSError(errno.EPERM, "subtree ignored by aw-watcher-git", path)
++        return orig_add_watch(self, path, mask)
++
++    inotify_c.Inotify._add_dir_watch = add_dir_watch
++    inotify_c.Inotify._add_watch = add_watch
++    logger.info("inotify ignore filter installed for %d dir names", len(ignored))
++
++
+ class GitActivityWatcher:
+     """main watcher class - sets up observer and heartbeat loop."""
+ 
+@@ -173,6 +227,7 @@
+             ignore_dirs=self._config["ignore_dirs"],
+             ignore_extensions=self._config.get("ignore_extensions", []),
+         )
++        _install_inotify_ignore_filter(self._config["ignore_dirs"])
+         self._observer = Observer()
+ 
+         repo_paths: dict[str, str] = {}

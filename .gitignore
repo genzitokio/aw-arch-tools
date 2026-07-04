@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.venv/
+# personal copy of the distraction/project config — keep it out of forks
+daily/categories.json

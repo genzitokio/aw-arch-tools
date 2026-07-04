@@ -1,0 +1,29 @@
+--- a/git_utils.py	2026-04-09 14:40:51.206335912 +0300
++++ b/git_utils.py	2026-04-09 14:40:51.208193377 +0300
+@@ -12,15 +12,24 @@
+ 
+ 
+ def find_git_repos(directory: str) -> list[str]:
+-    """walk a directory and return paths of all git repositories found."""
++    """walk a directory and return paths of all git repositories found.
++
++    If the directory itself is a git repo, return it directly.
++    Otherwise scan immediate children (following symlinks).
++    """
+     repos: list[str] = []
+     root = os.path.expanduser(directory)
+     if not os.path.isdir(root):
+         logger.warning("directory does not exist: %s", root)
+         return repos
+ 
++    root_git = os.path.join(root, ".git")
++    if os.path.isdir(root_git) or os.path.isfile(root_git):
++        repos.append(root)
++        return repos
++
+     for entry in os.scandir(root):
+-        if entry.is_dir(follow_symlinks=False):
++        if entry.is_dir(follow_symlinks=True):
+             git_dir = os.path.join(entry.path, ".git")
+             if os.path.isdir(git_dir) or os.path.isfile(git_dir):
+                 repos.append(entry.path)

@@ -1,0 +1,34 @@
+--- a/config.py	2026-04-09 14:40:51.205371094 +0300
++++ b/config.py	2026-04-09 14:40:51.207350884 +0300
+@@ -40,16 +40,25 @@
+ 
+ 
+ def load_config() -> dict:
+-    """load config from aw-core TOML config, falling back to defaults."""
++    """load config from TOML file in aw-core config dir, falling back to defaults."""
++    import os
++    import tomllib
++
+     config = dict(DEFAULT_CONFIG)
+ 
+     try:
+-        from aw_core.config import load_config_toml
++        from aw_core import dirs
++
++        config_dir = dirs.get_config_dir("aw-watcher-git")
++        config_file_path = os.path.join(config_dir, "aw-watcher-git.toml")
+ 
+-        toml_config = load_config_toml("aw-watcher-git", DEFAULT_CONFIG)
+-        config.update(toml_config)
+-    except ImportError:
+-        logger.info("aw-core config not available, using defaults")
++        if os.path.isfile(config_file_path):
++            with open(config_file_path, "rb") as f:
++                toml_config = tomllib.load(f)
++            section = toml_config.get("aw-watcher-git", toml_config)
++            if isinstance(section, dict):
++                config.update(section)
++                logger.info("loaded config from %s", config_file_path)
+     except Exception as e:
+         logger.warning("failed to load TOML config: %s, using defaults", e)
+ 

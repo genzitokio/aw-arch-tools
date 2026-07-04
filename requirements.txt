@@ -1,0 +1,4 @@
+# Shared by both watchers (validate-buckets and daily use stdlib only)
+aw-client>=0.5
+# Only needed by watchers/aw-watcher-afk-input
+evdev>=1.6

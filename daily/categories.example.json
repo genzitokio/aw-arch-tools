@@ -1,0 +1,32 @@
+{
+  "_comment": "Copy this file to categories.json (same directory) and edit. distraction_domains = URL hosts counted as distraction (subdomains match too). distraction_whitelist = substrings matched against URL OR page title; if any matches, the event is NOT distraction even when the domain matches — use raw YouTube playlist IDs (PL...) to whitelist a whole course, or channel/title keywords for educational content. distraction_apps = window app/wmclass names counted as distraction. distraction_app_whitelist = substrings matched against the window title; if any matches, the app event is NOT distraction (work chats inside a generally-leisure messenger). chrome_host_project = URL host -> project name, attributes browser time to a project (dev servers, project domains, docs).",
+  "chrome_host_project": {
+    "localhost:5173": "my-project",
+    "localhost:3000": "my-project",
+    "github.com": "code-review"
+  },
+  "distraction_domains": [
+    "youtube.com",
+    "youtu.be",
+    "reddit.com",
+    "twitch.tv",
+    "instagram.com",
+    "tiktok.com",
+    "x.com",
+    "twitter.com",
+    "netflix.com",
+    "vk.com"
+  ],
+  "distraction_whitelist": [
+    "PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "conference talk",
+    "lecture"
+  ],
+  "distraction_apps": [
+    "org.telegram.desktop",
+    "discord"
+  ],
+  "distraction_app_whitelist": [
+    "Work Chat"
+  ]
+}

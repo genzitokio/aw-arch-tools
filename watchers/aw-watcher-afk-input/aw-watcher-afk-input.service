@@ -1,0 +1,17 @@
+[Unit]
+Description=ActivityWatch AFK watcher based on /dev/input (evdev)
+# No hard dependency on an aw-server unit: the watcher exits on connection
+# failure and Restart= brings it back until the server is up.
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/aw-arch-tools/watchers/aw-watcher-afk-input/aw_watcher_afk_input.py
+# If you installed the Python deps into a venv instead of user site-packages:
+# ExecStart=%h/aw-arch-tools/.venv/bin/python3 %h/aw-arch-tools/watchers/aw-watcher-afk-input/aw_watcher_afk_input.py
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=default.target
