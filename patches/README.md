@@ -1,6 +1,6 @@
 # patches — aw-watcher-git fixes
 
-Four local patches for [thatmike1/aw-watcher-git](https://github.com/thatmike1/aw-watcher-git),
+Local patches for [thatmike1/aw-watcher-git](https://github.com/thatmike1/aw-watcher-git),
 applied into its pipx venv (patches are lost on `pipx reinstall` — re-run the
 applier after).
 
@@ -19,20 +19,29 @@ applier after).
    (`is_dir(follow_symlinks=False)`). Fix: check root-as-repo first, then
    scan children with `follow_symlinks=True`.
 
-3. **`aw-watcher-git-watcher-dedup.patch`** — the git-status phase
-   re-heartbeated repos already heartbeated by the window-crossref phase in
-   the same loop iteration. Fix: track window-heartbeated repo names, skip
-   them in the git-status phase.
+3. **`aw-watcher-git-watcher.patch`** — one combined diff for `watcher.py`
+   covering three fixes (one file so `patch`-level idempotence checks don't
+   fight over overlapping hunks):
 
-4. **`aw-watcher-git-inotify-ignore.patch`** — watchdog's recursive
-   `schedule()` puts an inotify watch on **every** directory before any event
-   filtering happens; with a few JS/Python repos that's tens of thousands of
-   kernel watches, and every `npm install` / vite rebuild / `uv sync` storm
-   wakes the process just to discard events by name. Fix: monkeypatch
-   `watchdog.observers.inotify_c.Inotify` to prune `ignore_dirs` names at
-   watch-creation time (`.git` is never pruned — branch-change detection
-   watches it). On one real setup this dropped 42.8k watches to 10.8k.
-   No-op on non-inotify platforms.
+   - **dedup**: the git-status phase re-heartbeated repos already
+     heartbeated by the window-crossref phase in the same loop iteration.
+     Fix: track window-heartbeated repo names, skip them in phase 3.
+   - **inotify-ignore**: watchdog's recursive `schedule()` puts an inotify
+     watch on **every** directory before any event filtering happens; with a
+     few JS/Python repos that's tens of thousands of kernel watches, and
+     every `npm install` / vite rebuild / `uv sync` storm wakes the process
+     just to discard events by name. Fix: monkeypatch
+     `watchdog.observers.inotify_c.Inotify` to prune `ignore_dirs` names at
+     watch-creation time (`.git` is never pruned — branch-change detection
+     watches it). On one real setup this dropped 42.8k watches to 10.8k.
+     No-op on non-inotify platforms.
+   - **unique-heartbeat-ts**: the loop stamped every phase's heartbeat with
+     one shared `now`. aw-server ≤0.13.2 `replace_last_event` updates rows by
+     `endtime = max(endtime)`, so two same-instant events for different repos
+     get clobbered together by the next merge — events were silently
+     overwritten and duplicated. Fix: fresh `datetime.now()` per heartbeat.
+     Upstream fixed the server side in master (update by id), unreleased as
+     of 2026-07.
 
 ## Applying
 
