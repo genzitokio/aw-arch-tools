@@ -1,17 +1,13 @@
 --- a/watcher.py
 +++ b/watcher.py
-@@ -1,6 +1,6 @@
- """core watcher - monitors filesystem changes and sends heartbeats to ActivityWatch."""
- 
+@@ -3 +3 @@
 -import glob
 +import errno
- import logging
- import os
- import signal
-@@ -30,30 +30,6 @@
- EVENT_TYPE = "git.activity"
- 
- 
+@@ -4,0 +5 @@
++import json
+@@ -31,24 +31,0 @@
+-
+-
 -def _mic_in_use() -> bool:
 -    """detect whether any application is actively capturing the microphone.
 -
@@ -34,15 +30,7 @@
 -    except OSError:
 -        pass
 -    return False
--
--
- class FileChangeHandler(FileSystemEventHandler):
-     """handles filesystem events and buffers activity per repo."""
- 
-@@ -133,6 +109,59 @@
-             return events
- 
- 
+@@ -135,0 +113,53 @@
 +def _install_inotify_ignore_filter(ignore_dirs: list[str]) -> None:
 +    """Prevent inotify watches on ignored subtrees (node_modules, .venv, ...).
 +
@@ -96,49 +84,70 @@
 +    logger.info("inotify ignore filter installed for %d dir names", len(ignored))
 +
 +
- class GitActivityWatcher:
-     """main watcher class - sets up observer and heartbeat loop."""
- 
-@@ -171,8 +200,7 @@
-         """start the watcher - blocks until shutdown."""
-         self._running = True
-         signal.signal(signal.SIGINT, self._handle_signal)
+@@ -174,2 +204 @@
 -        if sys.platform != "win32":
 -            signal.signal(signal.SIGTERM, self._handle_signal)
 +        signal.signal(signal.SIGTERM, self._handle_signal)
- 
-         # wait for AW server
-         logger.info("waiting for ActivityWatch server...")
-@@ -199,6 +227,7 @@
-             ignore_dirs=self._config["ignore_dirs"],
-             ignore_extensions=self._config.get("ignore_extensions", []),
-         )
+@@ -201,0 +231 @@
 +        _install_inotify_ignore_filter(self._config["ignore_dirs"])
-         self._observer = Observer()
- 
-         repo_paths: dict[str, str] = {}
-@@ -234,8 +263,6 @@
-                     hostname=hostname,
-                     watched_repos=list(repo_paths.keys()),
-                     repo_aliases=self._config.get("repo_aliases", {}),
+@@ -205,14 +235,29 @@
+-        for directory in self._config["directories"]:
+-            expanded = os.path.expanduser(directory)
+-            repos = find_git_repos(expanded)
+-            for repo_path in repos:
+-                try:
+-                    self._observer.schedule(handler, repo_path, recursive=True)
+-                    repo_name = os.path.basename(repo_path)
+-                    repo_paths[repo_name] = repo_path
+-                    logger.info("watching: %s", repo_path)
+-                except OSError as e:
+-                    logger.warning("failed to watch %s: %s", repo_path, e)
+-
+-        if not repo_paths:
+-            logger.warning("no git repos found to watch")
++        watches = {}
++        crossref = None
++
++        def refresh_repos():
++            discovered = set()
++            for directory in self._config["directories"]:
++                discovered.update(os.path.realpath(p) for p in find_git_repos(directory))
++            for path in sorted(set(watches) - discovered):
++                self._observer.unschedule(watches.pop(path))
++            for path in sorted(discovered - set(watches)):
++                watches[path] = self._observer.schedule(handler, path, recursive=True)
++                logger.info("watching: %s", path)
++            repo_paths.clear()
++            for path in sorted(watches):
++                name = os.path.basename(path)
++                if name in repo_paths:
++                    raise RuntimeError(f"ambiguous repository name {name}: {repo_paths[name]}, {path}")
++                repo_paths[name] = path
++            if crossref is not None:
++                crossref._watched_repos = set(repo_paths)
++                crossref._watched_repos_lower = {name.lower(): name for name in repo_paths}
++            # Health checks can distinguish a sleeping watcher from a stuck loop.
++            runtime = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
++            status = runtime / f"aw-watcher-git-{os.getuid()}.json"
++            tmp = status.with_suffix(".tmp")
++            tmp.write_text(json.dumps({"checked_at": time.time(), "repos": sorted(watches)}))
++            tmp.replace(status)
++
++        refresh_repos()
+@@ -237,2 +281,0 @@
 -                    repo_paths=repo_paths,
 -                    personal_repos=self._config.get("personal_repos", []),
-                 )
-                 logger.info("window cross-referencing enabled")
-             except Exception:
-@@ -246,8 +273,6 @@
-         recent_active_repos: dict[str, float] = {}
-         git_status_interval = self._config.get("git_status_interval", 60.0)
-         afk_aware = self._config.get("afk_aware", True)
+@@ -244,0 +288 @@
++        last_discovery = time.monotonic()
+@@ -249,2 +292,0 @@
 -        suppress_on_call = self._config.get("suppress_on_call", True)
 -        mic_suppressed_prev = False
- 
-         try:
-             while self._running:
-@@ -255,28 +280,17 @@
-                 now = datetime.now(timezone.utc)
-                 fs_repo_names: set[str] = set()
- 
+@@ -253,0 +296,3 @@
++                if time.monotonic() - last_discovery >= 300:
++                    refresh_repos()
++                    last_discovery = time.monotonic()
+@@ -257,16 +301,0 @@
+-
 -                # suppression signals: real file saves (phase 1) always count,
 -                # but inferred activity (phases 2 & 3) is paused while on a call
 -                # or while the afk watcher reports the user is away.
@@ -154,12 +163,7 @@
 -                    afk = crossref.is_afk()
 -
 -                suppress_inferred = mic_active or afk
--
-                 # phase 1: drain filesystem events (existing behavior)
-                 events = handler.drain_buffer()
-                 for event_data in events:
-                     fs_repo_names.add(event_data["repo"])
-                     recent_active_repos[event_data["repo"]] = now_ts
+@@ -279 +308,6 @@
 -                    event = Event(timestamp=now, data=event_data)
 +                    # Fresh timestamp per event: aw-server v0.13.2's
 +                    # replace_last_event updates by endtime=max(endtime), so
@@ -167,51 +171,26 @@
 +                    # the next merge (events for other repos are overwritten
 +                    # and duplicated). Unique microseconds avoid the collision.
 +                    event = Event(timestamp=datetime.now(timezone.utc), data=event_data)
-                     self._client.heartbeat(
-                         self._bucket_id,
-                         event,
-@@ -290,17 +304,18 @@
-                     )
- 
-                 # phase 2: window cross-referencing
+@@ -293 +327,2 @@
 -                if crossref is not None and not suppress_inferred:
 +                window_repo_names: set[str] = set()
 +                if crossref is not None:
-                     try:
+@@ -295,2 +330 @@
 -                        # afk already handled above; avoid a duplicate bucket query
 -                        window_repo = crossref.get_active_repo(afk_aware=False)
 +                        window_repo = crossref.get_active_repo(afk_aware=afk_aware)
-                         if window_repo and window_repo not in fs_repo_names:
-                             repo_path = repo_paths.get(window_repo)
-                             if repo_path:
-                                 branch = get_branch(repo_path)
-                                 event_data = {"repo": window_repo, "branch": branch}
-                                 recent_active_repos[window_repo] = now_ts
+@@ -303 +337,2 @@
 -                                event = Event(timestamp=now, data=event_data)
 +                                window_repo_names.add(window_repo)
 +                                event = Event(timestamp=datetime.now(timezone.utc), data=event_data)
-                                 self._client.heartbeat(
-                                     self._bucket_id,
-                                     event,
-@@ -316,18 +331,18 @@
-                         logger.debug("window cross-ref failed", exc_info=True)
- 
-                 # phase 3: git-status polling (less frequent)
+@@ -319 +354 @@
 -                if not suppress_inferred and now_ts - last_git_status_time >= git_status_interval:
 +                if now_ts - last_git_status_time >= git_status_interval:
-                     last_git_status_time = now_ts
-                     for repo_name, last_active in list(recent_active_repos.items()):
-                         if now_ts - last_active > 300:
-                             continue
+@@ -324 +359 @@
 -                        if repo_name in fs_repo_names:
 +                        if repo_name in fs_repo_names or repo_name in window_repo_names:
-                             continue
-                         repo_path = repo_paths.get(repo_name)
-                         if repo_path and has_dirty_worktree(repo_path):
-                             branch = get_branch(repo_path)
-                             event_data = {"repo": repo_name, "branch": branch}
+@@ -330 +365 @@
 -                            event = Event(timestamp=now, data=event_data)
 +                            event = Event(timestamp=datetime.now(timezone.utc), data=event_data)
-                             self._client.heartbeat(
-                                 self._bucket_id,
-                                 event,
+@@ -351,0 +387 @@
++            raise

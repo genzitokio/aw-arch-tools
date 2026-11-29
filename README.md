@@ -73,8 +73,8 @@ report; **`validate-buckets` checks** that the buckets are alive and well-shaped
 **Which components you actually need depends on what you want:**
 
 - Minimum useful setup: `awatcher` (upstream — window + basic AFK) + `daily`.
-- Trustworthy AFK on Wayland: add **`aw-watcher-afk-input`** (`daily` OR-merges
-  both AFK sources — either one saying "active" wins).
+- Trustworthy AFK on Wayland: add **`aw-watcher-afk-input`** (`daily` uses its
+  recorded status first and awatcher only where input status is missing).
 - Claude Code time: add **`aw-watcher-claude-code`**.
 - Git commits as intent lines in the report: add **`aw-watcher-git`** (+ our
   patches).

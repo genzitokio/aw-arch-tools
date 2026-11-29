@@ -23,13 +23,23 @@ active 6h53m  productive 4h38m  distraction 2h15m  afk 9h02m
   exactly one project. Attribution priority: Claude Code session > VS Code
   window title > terminal inside a Claude Code session span > browser host
   mapping > `Other`.
-- **Two AFK sources merged** — `aw-watcher-afk` (compositor) and
-  `aw-watcher-afk-input` (evdev) are OR-ed; either one saying "active" counts.
+- **Visible coverage gaps** - neighboring window samples can bridge gaps up
+  to 3 seconds; longer gaps remain in `unattributed_seconds` and are never
+  assigned to a project. `total_active_seconds` is the chosen active time;
+  `active_seconds` is the part attributed to windows and projects.
+- **Input-priority AFK** - `aw-watcher-afk-input` (evdev) decides where it has
+  recorded a status. `aw-watcher-afk` (compositor) fills only uncovered spans.
+  Explicit input AFK excludes that time even when awatcher reports activity.
+  The report and JSON expose `aw_active_input_afk_seconds` and
+  `input_active_aw_afk_seconds` when both sources have events. These measure
+  explicit conflicting statuses; missing sensor coverage is not counted as
+  agreement or disagreement.
 - **Chronological timeline** — work segments merged per project, micro-blips
   absorbed, segments split on long AFK gaps.
 - **Intent lines** — git commits (from repos listed in your
   `aw-watcher-git.toml`) and opening prompts of Claude Code sessions, placed
-  into the timeline where they happened.
+  into the timeline where they happened. Git worktree branches are included;
+  commits shared by worktrees are counted once.
 - **Distraction classification** — rule-based via `categories.json`
   (domains, title whitelist, apps). URL-opaque browsers (no extension →
   no URL) are counted as distraction by default.
@@ -46,10 +56,14 @@ cp categories.example.json categories.json   # then edit
 ./daily.py --date 2026-07-01
 ```
 
-Expected buckets: `aw-watcher-window_*`, `aw-watcher-afk_*` and/or
-`aw-watcher-afk-input_*`, optionally `aw-watcher-web-chrome_*` (browser
-extension) and `aw-watcher-claude-code_*`. Missing buckets degrade
-gracefully — the report just loses that dimension.
+Expected buckets: `aw-watcher-window_*`, `aw-watcher-afk_*`,
+`aw-watcher-afk-input_*`, `aw-watcher-web-chrome_*` (browser extension),
+and `aw-watcher-claude-code_*`. The `aw-watcher-codex_*` bucket is optional.
+A missing required bucket or API failure stops the report with an error.
+
+Browser windows are split at tab changes and five minutes after the last
+extension heartbeat. New-tab events stop attribution to the previous URL.
+`chrome_without_tab_seconds` reports active Chrome time with no usable tab URL.
 
 If you follow several Claude Code installations, set the same
 `AW_CLAUDE_ROOTS` used by the watcher so intent lines cover all of them.

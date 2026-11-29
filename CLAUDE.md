@@ -51,7 +51,8 @@ alongside it — you'll get duplicate window/afk buckets.
   `CLOCK_BOOTTIME` (suspend counts as idle), device rescan every 60 s.
   Requires the `input` group.
 - **`daily/daily.py`** — daily report. Per-second attribution: window events
-  ∩ union(not-afk of both AFK buckets); classification priority
+  intersect input-based active intervals, with awatcher filling uncovered
+  input spans; classification priority
   CC-session > VS Code title > terminal inside a CC-session span >
   browser host (`categories.json` `chrome_host_project`) > Other. Intent lines
   from git commits and first prompts of CC sessions. Modes: default / `--short`
@@ -157,3 +158,15 @@ everything back up.
   config in the gitignored `categories.json`.
 - Analysis/one-off exploration: prefer inline `python3` over committing throwaway
   scripts.
+
+## 2026-09-08 tracking maintenance
+
+- `watchers/aw-watcher-codex/` adds local task intervals without transcript text.
+- Git discovery excludes hidden child directories, rescans configured roots every
+  five minutes and updates inotify subscriptions without restarting. Explicit
+  hidden roots (such as a dotfiles repository) remain supported.
+- Validator checks poll-loop health, not just service existence. The Git patch
+  and updated validator should be deployed together.
+- Reports propagate server errors; callers should replace cache files atomically.
+- Tests: `python3 -m unittest discover -s tests`; use an aw-watcher-git virtualenv
+  to include the real inotify discovery test.
