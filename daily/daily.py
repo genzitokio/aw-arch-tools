@@ -8,23 +8,24 @@ renders in one of four modes:
     ./daily.py                    # default: chronological day narrative
     ./daily.py --short            # one-liner summary
     ./daily.py --full             # chronological + breakdowns + web
-    ./daily.py --json             # compact JSON for DMS widget cache
+    ./daily.py --json             # JSON for widgets and dashboards
 
 Time accounting:
-    Events from window/chrome/cc watchers have exact timestamps and durations.
+    Window samples are bridged only across gaps of at most three seconds.
     We intersect them with AFK intervals: only not-afk portions count as
-    active time. Each second of active time is attributed to exactly one
-    project via priority: CC > VSCode title > Chrome host > "Other".
-    No 60-second slot grid, no winner-takes-all — accurate to the second.
+    attributed time. Longer not-afk gaps are reported separately as unknown.
+    Project priority: CC > VSCode title > Chrome host > "Other".
 
 Day boundary: calendar day in local timezone. AW stores UTC; we convert.
 """
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -33,7 +34,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # ---- Config ----
 
@@ -67,12 +68,39 @@ AFK = f"aw-watcher-afk_{HOST}"
 AFK_INPUT = f"aw-watcher-afk-input_{HOST}"
 CHROME = f"aw-watcher-web-chrome_{HOST}"
 CC = f"aw-watcher-claude-code_{HOST}"
+CODEX = f"aw-watcher-codex_{HOST}"
+ANTIGRAVITY = f"aw-watcher-antigravity_{HOST}"
+
+ANTIGRAVITY_HOMES = [
+    Path(p).expanduser()
+    for p in os.environ.get("AW_ANTIGRAVITY_HOMES", "").split(os.pathsep)
+    if p
+] or [Path.home() / ".gemini" / "antigravity-cli"]
+
+
+def _codex_homes() -> list[Path]:
+    configured = os.environ.get("AW_CODEX_HOMES")
+    if configured is not None:
+        return [Path(v).expanduser() for v in configured.split(os.pathsep) if v]
+    homes = [Path.home() / ".codex", Path.home() / ".codex-alt"]
+    if os.environ.get("CODEX_HOME"):
+        homes.append(Path(os.environ["CODEX_HOME"]).expanduser())
+    return list(dict.fromkeys(homes))
+
+
+CODEX_HOMES = _codex_homes()
 
 # host → project mapping for chrome-based classification.
 # Loaded from categories.json ("chrome_host_project") in main().
 CHROME_HOST_PROJECT: dict[str, str] = {}
 
-TERMINAL_APPS = {"kitty", "alacritty", "foot", "wezterm", "gnome-terminal"}
+TERMINAL_APPS = {"kitty", "alacritty", "foot", "wezterm", "gnome-terminal", "com.mitchellh.ghostty"}
+VSCODE_APPS = {"code", "com.microsoft.vscode"}
+OBSIDIAN_APPS = {"obsidian", "md.obsidian.obsidian"}
+AGENT_WINDOW_APPS = TERMINAL_APPS | VSCODE_APPS | {"codex", "chatgpt", "antigravity"}
+ANTIGRAVITY_TURN_LEAD = timedelta(seconds=30)
+ANTIGRAVITY_TURN_TAIL = timedelta(seconds=120)
+DEEP_WORK_MIN_SECONDS = 25 * 60
 
 # ---- ANSI colors ----
 
@@ -108,8 +136,12 @@ def fetch_events(bucket: str, start: datetime, end: datetime) -> list[dict]:
     try:
         with urllib.request.urlopen(url, timeout=5) as r:
             return json.load(r)
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError):
-        return []
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and bucket in (CODEX, ANTIGRAVITY):
+            return []  # Optional agent watchers may not exist on all installations.
+        raise RuntimeError(f"ActivityWatch bucket {bucket}: HTTP {exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot read ActivityWatch bucket {bucket}: {exc}") from exc
 
 
 def parse_ts(raw: str) -> datetime:
@@ -120,6 +152,60 @@ def event_bounds(e: dict) -> tuple[datetime, datetime]:
     start = parse_ts(e["timestamp"])
     end = start + timedelta(seconds=e.get("duration", 0))
     return start, end
+
+
+def bridge_window_samples(events: list[dict], max_gap: float = 3.0) -> list[dict]:
+    """Fill only short gaps between consecutive window samples.
+
+    awatcher polls once a second. A changing window title can produce a zero
+    duration event at every poll, while normal title changes also leave a
+    short gap after the previous heartbeat. The next sample bounds how long
+    the previous window may be carried forward. Longer gaps stay unknown.
+    """
+    ordered = sorted(events, key=lambda e: (e["timestamp"], e.get("id", 0)))
+    out = []
+    for i, event in enumerate(ordered):
+        out.append(event)
+        if i + 1 == len(ordered):
+            continue
+        _, end = event_bounds(event)
+        next_start, _ = event_bounds(ordered[i + 1])
+        gap = (next_start - end).total_seconds()
+        if 0 < gap <= max_gap:
+            out.append(dict(event, timestamp=end.isoformat(), duration=gap))
+    return out
+
+
+def merge_intervals(intervals: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    merged = []
+    for start, end in sorted(intervals):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def uncovered_intervals(active: list[tuple[datetime, datetime]],
+                        covered: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    """Return active intervals with no window event, without guessing an app."""
+    missing = []
+    j = 0
+    for start, end in active:
+        cursor = start
+        while j < len(covered) and covered[j][1] <= start:
+            j += 1
+        k = j
+        while k < len(covered) and covered[k][0] < end:
+            if covered[k][0] > cursor:
+                missing.append((cursor, min(end, covered[k][0])))
+            cursor = max(cursor, covered[k][1])
+            k += 1
+        if cursor < end:
+            missing.append((cursor, end))
+    return missing
 
 
 def dedup_events(events: list[dict], key_fields: tuple[str, ...]) -> list[dict]:
@@ -135,34 +221,23 @@ def dedup_events(events: list[dict], key_fields: tuple[str, ...]) -> list[dict]:
 
 
 def fetch_cc_events(start: datetime, end: datetime) -> list[dict]:
-    """Fetch Claude Code events. Since the single-bucket redesign of
-    aw-watcher-claude-code (2026-07-04) all sessions live in one bucket."""
-    return fetch_events(CC, start, end)
+    """Fetch Claude Code, Codex, and Antigravity CLI task events."""
+    return (
+        fetch_events(CC, start, end)
+        + fetch_events(CODEX, start, end)
+        + fetch_events(ANTIGRAVITY, start, end)
+    )
 
 
 # ---- Proportional time engine ----
 
 
-def build_not_afk_intervals(afk_events: list[dict], day_start: datetime, day_end: datetime) -> list[tuple[datetime, datetime]]:
-    """Extract not-afk intervals from AFK events (merged from multiple buckets).
+def recorded_not_afk_intervals(afk_events: list[dict], day_start: datetime, day_end: datetime) -> list[tuple[datetime, datetime]]:
+    """Read raw active intervals from one AFK source.
 
-    We read two independent AFK sources:
-      - aw-watcher-afk (bundled in awatcher) — hyprctl-based focus signal
-      - aw-watcher-afk-input — standalone input-device based detector
-
-    Either one is enough to consider the user active. This is defensive because
-    awatcher's AFK has a known boot-time race: its not-afk event can stick with
-    duration=0 and never grow via heartbeats after a wedge, so its "active"
-    interval becomes invisible to proportional aggregation. afk-input doesn't
-    share that path. Using the union makes the report robust to either
-    detector missing an activity burst.
-
-    Per-event rules:
-      - duration>0: the normal heartbeat-maintained active interval.
-      - duration=0 AND timestamp within the last 10 minutes of now(): treat as
-        currently-live and extend to now. This catches the post-wedge awatcher
-        case where a fresh not-afk event exists but isn't being extended.
-      - older duration=0 events are stale markers — drop.
+    Recent zero-duration active markers are extended to now, since a live
+    heartbeat may not have been merged yet. Old zero-duration markers are
+    ignored; they do not prove a lasting active interval.
     """
     now = datetime.now(timezone.utc)
     intervals = []
@@ -180,25 +255,73 @@ def build_not_afk_intervals(afk_events: list[dict], day_start: datetime, day_end
         end = min(end, day_end)
         if s < end:
             intervals.append((s, end))
-    intervals.sort()
-    # Merge overlapping/adjacent intervals from the two sources
-    merged: list[tuple[datetime, datetime]] = []
-    for s, e in intervals:
-        if merged and s <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+    return merge_intervals(intervals)
+
+
+def explicit_afk_intervals(events: list[dict], day_start: datetime, day_end: datetime) -> list[tuple[datetime, datetime]]:
+    """Use only recorded AFK durations; a zero-duration marker proves no interval."""
+    intervals = []
+    for event in events:
+        if event.get("data", {}).get("status") != "afk" or event.get("duration", 0) <= 0:
+            continue
+        start, end = event_bounds(event)
+        start, end = max(start, day_start), min(end, day_end)
+        if start < end:
+            intervals.append((start, end))
+    return merge_intervals(intervals)
+
+
+def build_not_afk_intervals(afk_events: list[dict], day_start: datetime, day_end: datetime) -> list[tuple[datetime, datetime]]:
+    """Use input status first; use awatcher where input status is unrecorded.
+
+    Untagged events are treated as awatcher data for legacy callers.
+    Explicit input AFK wins even if a raw active event overlaps it.
+    """
+    input_events = [event for event in afk_events if event.get("_afk_source") == "input"]
+    aw_events = [event for event in afk_events if event.get("_afk_source") != "input"]
+    input_idle = explicit_afk_intervals(input_events, day_start, day_end)
+    input_active = uncovered_intervals(
+        recorded_not_afk_intervals(input_events, day_start, day_end), input_idle,
+    )
+    input_coverage = merge_intervals(input_active + input_idle)
+    aw_active = recorded_not_afk_intervals(aw_events, day_start, day_end)
+    aw_fallback = uncovered_intervals(aw_active, input_coverage)
+    return merge_intervals(input_active + aw_fallback)
+
+
+def overlapping_seconds(left: list[tuple[datetime, datetime]],
+                        right: list[tuple[datetime, datetime]]) -> float:
+    """Count overlap of two sorted, non-overlapping interval lists once."""
+    total = 0.0
+    i = j = 0
+    while i < len(left) and j < len(right):
+        start = max(left[i][0], right[j][0])
+        end = min(left[i][1], right[j][1])
+        if start < end:
+            total += (end - start).total_seconds()
+        if left[i][1] <= right[j][1]:
+            i += 1
         else:
-            merged.append((s, e))
-    return merged
+            j += 1
+    return total
+
+
+def afk_conflicts(afk_events: list[dict], day_start: datetime, day_end: datetime) -> tuple[float, float, bool]:
+    """Measure explicit source disagreements without changing active time."""
+    aw = [event for event in afk_events if event.get("_afk_source") == "awatcher"]
+    input_events = [event for event in afk_events if event.get("_afk_source") == "input"]
+    if not aw or not input_events:
+        return 0.0, 0.0, False
+    aw_active = recorded_not_afk_intervals(aw, day_start, day_end)
+    input_active = recorded_not_afk_intervals(input_events, day_start, day_end)
+    aw_idle = explicit_afk_intervals(aw, day_start, day_end)
+    input_idle = explicit_afk_intervals(input_events, day_start, day_end)
+    return (overlapping_seconds(aw_active, input_idle),
+            overlapping_seconds(input_active, aw_idle), True)
 
 
 def build_afk_intervals(afk_events: list[dict], day_start: datetime, day_end: datetime) -> list[tuple[datetime, datetime]]:
-    """Derive AFK intervals as the complement of union(not-afk) within the day.
-
-    With two independent AFK sources merged, iterating raw status="afk" events
-    would double-count time. Instead: the user is AFK only when *neither*
-    source reports not-afk. We also clip to now() so the open-ended tail of
-    the day (future) isn't classified as AFK.
-    """
+    """Complement of chosen active intervals, clipped before the future tail."""
     now = datetime.now(timezone.utc)
     effective_end = min(day_end, now)
     if effective_end <= day_start:
@@ -232,11 +355,30 @@ def intersect_duration(ev_start: datetime, ev_end: datetime,
 
 CWD_CONTAINERS = {
     "dev",
+    "maga-ml",
+    "build-hermes",
+    "Projects/maga-ml",
+    "Projects",
     "Downloads",
     ".local/share",
     ".config",
     ".claude/projects",
 }
+
+
+def discover_worktree_projects() -> dict[str, str]:
+    root = Path.home() / "worktrees"
+    projects = {}
+    if root.is_dir():
+        for parent in root.iterdir():
+            if parent.is_dir():
+                for child in parent.iterdir():
+                    if child.is_dir() and (child / ".git").exists():
+                        projects[child.name] = parent.name
+    return projects
+
+
+WORKTREE_PROJECTS = discover_worktree_projects()
 
 
 def project_from_cwd(cwd: str) -> str:
@@ -250,6 +392,8 @@ def project_from_cwd(cwd: str) -> str:
 
     rest = cwd[len(HOME) + 1:]
     parts = rest.split("/")
+    if parts[0] == "worktrees" and len(parts) >= 2:
+        return parts[1]
     for container in sorted(CWD_CONTAINERS, key=lambda c: -len(c)):
         prefix = container.split("/")
         if len(parts) > len(prefix) and parts[: len(prefix)] == prefix:
@@ -262,10 +406,8 @@ def project_from_vscode_title(title: str) -> str | None:
     if not title.endswith(suffix):
         return None
     core = title[: -len(suffix)]
-    parts = core.split(" - ")
-    if len(parts) < 2:
-        return None
-    return parts[-1].strip() or None
+    name = core.split(" - ")[-1].strip()
+    return WORKTREE_PROJECTS.get(name, name) or None
 
 
 # ---- Distraction ----
@@ -318,7 +460,7 @@ def is_distraction_url(url: str, title: str = "") -> bool:
 # Browsers where we cannot get URL (no extension) — treat all time as
 # distraction by default. User can override per-app via categories.json
 # "browsers_no_url_productive": [...] if a brave session was real work.
-OPAQUE_BROWSERS = {"brave-browser"}
+OPAQUE_BROWSERS = {"brave-browser", "tor browser"}
 
 
 # ---- CC session spans for terminal propagation ----
@@ -362,6 +504,61 @@ def cc_session_at(sessions: list[dict], t: datetime) -> dict | None:
 # ---- Proportional aggregation ----
 
 
+def _is_antigravity_window(app: str, title: str) -> bool:
+    app_l = app.lower()
+    if app_l == "antigravity":
+        return True
+    if app_l in TERMINAL_APPS:
+        tl = title.lower()
+        return "agy" in tl or "antigravity" in tl
+    return False
+
+
+def split_windows_at_codex_boundaries(windows, events):
+    """Do not attribute a long window to a task covering only its midpoint."""
+    base_edges = sorted({edge for event in events for edge in event_bounds(event)})
+    agy_edges = sorted({
+        edge
+        for event in events
+        if event.get("data", {}).get("instance") == "antigravity"
+        for s, e in (event_bounds(event),)
+        for edge in (s - ANTIGRAVITY_TURN_LEAD, s, e, e + ANTIGRAVITY_TURN_TAIL)
+    })
+    for window in windows:
+        wdata = window.get("data", {})
+        app = wdata.get("app", "")
+        title = wdata.get("title", "")
+        if app.lower() not in AGENT_WINDOW_APPS:
+            yield window
+            continue
+        edges = agy_edges if (agy_edges and _is_antigravity_window(app, title)) else base_edges
+        if not edges:
+            yield window
+            continue
+        start, end = event_bounds(window)
+        cuts = [start] + edges[bisect_right(edges, start):bisect_left(edges, end)] + [end]
+        for left, right in zip(cuts, cuts[1:]):
+            if left < right:
+                yield dict(window, timestamp=left.isoformat(), duration=(right-left).total_seconds(), _unsplit=window)
+
+
+def split_windows_at_chrome_boundaries(windows, chrome_events):
+    """Split Chrome windows where tab identity changes or expires."""
+    edges = sorted({edge for event in chrome_events
+                    for edge in (event_bounds(event)[0],
+                                 event_bounds(event)[1] + timedelta(seconds=300))})
+    for window in windows:
+        if window.get("data", {}).get("app") != "google-chrome" or not edges:
+            yield window
+            continue
+        start, end = event_bounds(window)
+        cuts = [start] + edges[bisect_right(edges, start):bisect_left(edges, end)] + [end]
+        for left, right in zip(cuts, cuts[1:]):
+            if left < right:
+                yield dict(window, timestamp=left.isoformat(),
+                           duration=(right - left).total_seconds(), _unsplit=window)
+
+
 def aggregate_proportional(
     window_events: list[dict],
     chrome_events: list[dict],
@@ -377,11 +574,29 @@ def aggregate_proportional(
     """
     has_afk_data = any(True for e in afk_events)
     not_afk = build_not_afk_intervals(afk_events, day_start, day_end)
+    aw_active_input_afk, input_active_aw_afk, has_both_afk_sources = afk_conflicts(
+        afk_events, day_start, day_end,
+    )
+    total_active_seconds = sum((end - start).total_seconds() for start, end in not_afk)
+    window_events = bridge_window_samples(window_events)
+
+    coverage = merge_intervals([
+        (max(start, day_start), min(end, day_end))
+        for start, end in (event_bounds(event) for event in window_events)
+    ])
+    unknown = uncovered_intervals(not_afk, coverage)
+    unattributed_seconds = sum((end - start).total_seconds() for start, end in unknown)
+    longest_gap_seconds = max(((end - start).total_seconds() for start, end in unknown), default=0)
 
     # Build lookup structures for chrome and CC
-    chrome_sorted = sorted(chrome_events, key=lambda e: e["timestamp"])
-    cc_sorted = sorted(cc_events, key=lambda e: e["timestamp"])
-    cc_spans = build_cc_session_spans(cc_events)
+    chrome_sorted = sorted(chrome_events, key=lambda e: parse_ts(e["timestamp"]))
+    chrome_starts = [parse_ts(e["timestamp"]) for e in chrome_sorted]
+    chrome_expires = [event_bounds(e)[1] + timedelta(seconds=300) for e in chrome_sorted]
+    agent_events = [e for e in cc_events if e.get("data", {}).get("instance") in ("codex", "antigravity")]
+    antigravity_events = [e for e in agent_events if e.get("data", {}).get("instance") == "antigravity"]
+    claude_events = [e for e in cc_events if e.get("data", {}).get("instance") not in ("codex", "antigravity")]
+    cc_sorted = sorted(claude_events, key=lambda e: e["timestamp"])
+    cc_spans = build_cc_session_spans(claude_events)
 
     def find_covering(events: list[dict], t: datetime) -> dict | None:
         """Find the event that covers time t."""
@@ -394,36 +609,9 @@ def aggregate_proportional(
         return None
 
     def find_chrome_at(t: datetime) -> dict | None:
-        """Last-known-state lookup for chrome events.
-
-        Chrome extension sends short heartbeats on tab changes. The last
-        event whose start <= t tells you what tab was active at time t,
-        as long as t is within the event's duration OR within a reasonable
-        window (next event or 5 minutes, whichever is first).
-        """
-        best = None
-        for i, e in enumerate(chrome_sorted):
-            s, end = event_bounds(e)
-            if s > t:
-                break
-            best = (i, e, s, end)
-        if best is None:
-            return None
-        i, e, s, end = best
-        # If t is within the event duration, definitely this one
-        if t < end:
-            return e
-        # If t is after the event ended, check: is there a next event?
-        # The tab stays active until the next chrome event fires.
-        if i + 1 < len(chrome_sorted):
-            next_start = parse_ts(chrome_sorted[i + 1]["timestamp"])
-            if t < next_start:
-                return e
-        else:
-            # Last chrome event of the day — valid for up to 5 min
-            if (t - end).total_seconds() < 300:
-                return e
-        return None
+        """Use the latest tab event until five minutes after its last heartbeat."""
+        i = bisect_right(chrome_starts, t) - 1
+        return chrome_sorted[i] if i >= 0 and t < chrome_expires[i] else None
 
     by_project: Counter = Counter()
     by_app: Counter = Counter()
@@ -434,12 +622,14 @@ def aggregate_proportional(
     timeline_by_hour: dict[int, Counter] = defaultdict(Counter)
     distraction_seconds = 0.0
     active_seconds = 0.0
+    chrome_without_tab_seconds = 0.0
 
     # Activity blocks for chronological timeline
     # Each block: {start, end, project, app, distraction, seconds}
     blocks: list[dict] = []
 
-    for we in window_events:
+    windows = split_windows_at_chrome_boundaries(window_events, chrome_sorted)
+    for we in split_windows_at_codex_boundaries(windows, agent_events):
         ev_start, ev_end = event_bounds(we)
         ev_start = max(ev_start, day_start)
         ev_end = min(ev_end, day_end)
@@ -451,8 +641,19 @@ def aggregate_proportional(
         else:
             secs = (ev_end - ev_start).total_seconds()
 
-        if secs < 0.5:
+        if secs <= 0:
             continue
+        if secs < 0.5:
+            # Artificial fragments must not lose fractions of recorded time.
+            original = we.get("_unsplit")
+            if original is None:
+                continue
+            original_start, original_end = event_bounds(original)
+            original_start, original_end = max(original_start, day_start), min(original_end, day_end)
+            original_secs = (intersect_duration(original_start, original_end, not_afk)
+                             if has_afk_data else (original_end-original_start).total_seconds())
+            if original_secs < 0.5:
+                continue
 
         wdata = we.get("data", {})
         app = wdata.get("app", "?")
@@ -464,12 +665,8 @@ def aggregate_proportional(
         chrome_url = ""
         chrome_title = ""
 
-        # Chrome last-known-state lookup — done ONCE per window event and
-        # only for actual chrome windows. The extension emits a heartbeat on
-        # tab change with small `duration` — exact-overlap lookup would only
-        # catch the first ~30s of a 10-min youtube watch; last-known-state
-        # holds the tab identity until the next chrome event or 5min timeout,
-        # which matches reality.
+        # Chrome windows are split at tab changes and expiry, so this lookup
+        # applies to the whole fragment rather than guessing from a long window.
         mid = ev_start + (ev_end - ev_start) / 2
         chrome_ev = find_chrome_at(mid) if app == "google-chrome" else None
         if chrome_ev:
@@ -480,18 +677,40 @@ def aggregate_proportional(
         cc_ev = find_covering(cc_sorted, mid)
         if cc_ev:
             project = project_from_cwd(cc_ev.get("data", {}).get("cwd", ""))
-        elif app == "code":
+        elif app.lower() in VSCODE_APPS:
             project = project_from_vscode_title(title) or "Other"
         elif app in TERMINAL_APPS:
             # Terminal without direct CC event — check session spans
             sess = cc_session_at(cc_spans, mid)
             if sess:
                 project = project_from_cwd(sess["cwd"])
-        elif app == "obsidian":
+        elif app.lower() in OBSIDIAN_APPS:
             project = "obsidian"
         elif chrome_url and not (chrome_url.startswith("chrome://newtab") or chrome_url == "newtab"):
             host = urlparse(chrome_url).netloc
             project = CHROME_HOST_PROJECT.get(host, "Other")
+
+        # Background Codex/Antigravity tasks must not claim browser or unrelated editor time.
+        # With parallel tasks, attribute only an unambiguous or title-matched project.
+        if project == "Other" and app.lower() in AGENT_WINDOW_APPS:
+            projects = {project_from_cwd(e.get("data", {}).get("cwd", ""))
+                        for e in agent_events if event_bounds(e)[0] <= mid <= event_bounds(e)[1]}
+            projects.discard("Other")
+            matches = {name for name in projects if name.lower() in title.lower()}
+            if len(matches) == 1:
+                project = matches.pop()
+            elif len(projects) == 1:
+                project = projects.pop()
+            elif not projects and _is_antigravity_window(app, title):
+                # User reading output or typing the next prompt in an explicit agy window.
+                near_projects = {
+                    project_from_cwd(e.get("data", {}).get("cwd", ""))
+                    for e in antigravity_events
+                    if event_bounds(e)[0] - ANTIGRAVITY_TURN_LEAD <= mid <= event_bounds(e)[1] + ANTIGRAVITY_TURN_TAIL
+                }
+                near_projects.discard("Other")
+                if len(near_projects) == 1:
+                    project = near_projects.pop()
 
         # Distraction detection.
         #
@@ -502,7 +721,7 @@ def aggregate_proportional(
         if app == "google-chrome":
             if chrome_ev and is_distraction_url(chrome_url, chrome_title):
                 is_dist = True
-        elif app in OPAQUE_BROWSERS:
+        elif app.lower() in OPAQUE_BROWSERS:
             is_dist = True
         elif is_distraction_app(app, title):
             is_dist = True
@@ -510,18 +729,21 @@ def aggregate_proportional(
         active_seconds += secs
         by_project[project] += secs
         by_app[app] += secs
+        if app == "google-chrome" and not chrome_url:
+            chrome_without_tab_seconds += secs
         if is_dist:
             distraction_seconds += secs
 
         hour_local = ev_start.astimezone(LOCAL_TZ).hour
         timeline_by_hour[hour_local][project] += secs
 
+        chrome_host = ""
         if app == "google-chrome" and chrome_url and not chrome_url.startswith("chrome://newtab") and chrome_url != "newtab":
-            host = urlparse(chrome_url).netloc or "(none)"
-            by_domain[host] += secs
+            chrome_host = urlparse(chrome_url).netloc or "(none)"
+            by_domain[chrome_host] += secs
             by_url_title[(chrome_url, chrome_title)] += secs
             if is_dist:
-                by_domain_distraction[host] += secs
+                by_domain_distraction[chrome_host] += secs
                 by_url_title_distraction[(chrome_url, chrome_title)] += secs
 
         blocks.append({
@@ -530,11 +752,12 @@ def aggregate_proportional(
             "project": project,
             "app": app,
             "title": title,
+            "host": chrome_host,
             "distraction": is_dist,
             "seconds": secs,
         })
 
-    # AFK = day minus union(not-afk). Avoids double-counting from two sources.
+    # AFK = day minus input-priority active intervals.
     afk_seconds = sum(
         (end - s).total_seconds()
         for s, end in build_afk_intervals(afk_events, day_start, day_end)
@@ -545,13 +768,24 @@ def aggregate_proportional(
     prod = int(round(active_seconds - distraction_seconds))
     dist = int(round(distraction_seconds))
 
+    sorted_blocks = sorted(blocks, key=lambda b: b["start"])
+    focus = compute_focus_metrics(sorted_blocks, active, prod)
+
     return {
         "active_seconds": active,
+        "total_active_seconds": int(round(total_active_seconds)) if has_afk_data else None,
+        "unattributed_seconds": int(round(unattributed_seconds)),
+        "longest_gap_seconds": int(round(longest_gap_seconds)),
         "afk_seconds": int(round(afk_seconds)),
         "has_afk_data": has_afk_data,
+        "has_both_afk_sources": has_both_afk_sources,
+        "aw_active_input_afk_seconds": int(round(aw_active_input_afk)),
+        "input_active_aw_afk_seconds": int(round(input_active_aw_afk)),
         "has_window_data": len(window_events) > 0,
         "productive_seconds": prod,
         "distraction_seconds": dist,
+        "chrome_without_tab_seconds": int(round(chrome_without_tab_seconds)),
+        "focus": focus,
         "by_project": Counter({k: int(round(v)) for k, v in by_project.items()}),
         "by_app": Counter({k: int(round(v)) for k, v in by_app.items()}),
         "by_domain": Counter({k: int(round(v)) for k, v in by_domain.items()}),
@@ -559,7 +793,188 @@ def aggregate_proportional(
         "by_domain_distraction": Counter({k: int(round(v)) for k, v in by_domain_distraction.items()}),
         "by_url_title_distraction": Counter({k: int(round(v)) for k, v in by_url_title_distraction.items()}),
         "timeline_by_hour": {h: Counter({k: int(round(v)) for k, v in c.items()}) for h, c in timeline_by_hour.items()},
-        "blocks": sorted(blocks, key=lambda b: b["start"]),
+        "blocks": sorted_blocks,
+    }
+
+
+def _norm_app_for_switch(app: str) -> str:
+    low = app.lower()
+    if low in VSCODE_APPS:
+        return "vscode"
+    if low in OBSIDIAN_APPS:
+        return "obsidian"
+    if low in ("org.telegram.desktop", "telegram"):
+        return "telegram"
+    return low
+
+
+def compute_focus_metrics(
+    blocks: list[dict],
+    active_seconds: int,
+    productive_seconds: int,
+) -> dict:
+    """Compute Deep Work blocks, context-switching rate, distraction triggers, and Focus Score."""
+    # 1. Deep Work blocks: continuous productive work on one real project (not Other).
+    # Allow brief <= 30s non-distraction detours and <= 120s idle gaps without breaking flow;
+    # break immediately on distraction > 15s, detour > 30s, or gap > 120s.
+    focus_runs: list[dict] = []
+    cur: dict | None = None
+    detour_secs = 0.0
+    dist_break_secs = 0.0
+
+    def close_cur():
+        nonlocal cur, detour_secs, dist_break_secs
+        if cur is not None and cur["seconds"] > 0:
+            focus_runs.append(cur)
+        cur = None
+        detour_secs = 0.0
+        dist_break_secs = 0.0
+
+    for b in blocks:
+        secs = b["seconds"]
+        proj = b["project"]
+        is_dist = b["distraction"]
+        is_work = (not is_dist) and (proj != "Other")
+
+        if cur is not None:
+            gap = (b["start"] - cur["last_ts"]).total_seconds()
+            if gap > 120:
+                close_cur()
+
+        if is_work:
+            if cur is None:
+                cur = {"project": proj, "start": b["start"], "end": b["end"], "last_ts": b["end"], "seconds": secs}
+                detour_secs = 0.0
+                dist_break_secs = 0.0
+            elif proj == cur["project"]:
+                cur["end"] = max(cur["end"], b["end"])
+                cur["last_ts"] = max(cur["last_ts"], b["end"])
+                cur["seconds"] += secs
+                detour_secs = 0.0
+                dist_break_secs = 0.0
+            else:
+                detour_secs += secs
+                if detour_secs > 30:
+                    close_cur()
+                    cur = {"project": proj, "start": b["start"], "end": b["end"], "last_ts": b["end"], "seconds": secs}
+                else:
+                    cur["last_ts"] = max(cur["last_ts"], b["end"])
+        else:
+            if cur is not None:
+                if is_dist:
+                    dist_break_secs += secs
+                    if dist_break_secs > 15:
+                        close_cur()
+                    else:
+                        cur["last_ts"] = max(cur["last_ts"], b["end"])
+                else:
+                    detour_secs += secs
+                    if detour_secs > 30:
+                        close_cur()
+                    else:
+                        cur["last_ts"] = max(cur["last_ts"], b["end"])
+    close_cur()
+
+    deep_blocks = [
+        {
+            "project": run["project"],
+            "start": run["start"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end": run["end"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "seconds": int(round(run["seconds"])),
+        }
+        for run in focus_runs
+        if run["seconds"] >= DEEP_WORK_MIN_SECONDS
+    ]
+    deep_work_seconds = sum(b["seconds"] for b in deep_blocks)
+    longest_focus_seconds = max((int(round(r["seconds"])) for r in focus_runs), default=0)
+
+    # 2. Context switches on collapsed runs >= 5s (ignores Alt+Tab pass-throughs).
+    runs: list[dict] = []
+    for b in blocks:
+        app_n = _norm_app_for_switch(b["app"])
+        target = b.get("host") or app_n
+        if (runs
+                and runs[-1]["project"] == b["project"]
+                and runs[-1]["app"] == app_n
+                and runs[-1]["distraction"] == b["distraction"]
+                and (b["start"] - runs[-1]["end"]).total_seconds() <= 30):
+            runs[-1]["end"] = max(runs[-1]["end"], b["end"])
+            runs[-1]["seconds"] += b["seconds"]
+            if b["distraction"] and not runs[-1]["target"]:
+                runs[-1]["target"] = target
+        else:
+            runs.append({
+                "start": b["start"],
+                "end": b["end"],
+                "project": b["project"],
+                "app": app_n,
+                "distraction": b["distraction"],
+                "target": target,
+                "seconds": b["seconds"],
+            })
+
+    sig_runs = [r for r in runs if r["seconds"] >= 5.0]
+    project_switches = 0
+    app_switches = 0
+    for prev, nxt in zip(sig_runs, sig_runs[1:]):
+        if (nxt["start"] - prev["end"]).total_seconds() > 300:
+            continue
+        if prev["project"] != nxt["project"] or prev["distraction"] != nxt["distraction"]:
+            project_switches += 1
+        if prev["app"] != nxt["app"]:
+            app_switches += 1
+
+    switches_per_hour = round(project_switches / (active_seconds / 3600.0), 1) if active_seconds >= 300 else 0.0
+
+    # 3. Distraction triggers: productive run (>= 10s) immediately followed by distraction run (>= 15s).
+    # Coalesce consecutive distraction runs into one episode.
+    trig_counts: Counter = Counter()
+    trig_secs: Counter = Counter()
+    i = 0
+    while i < len(sig_runs):
+        r = sig_runs[i]
+        if not r["distraction"] and r["seconds"] >= 10.0 and i + 1 < len(sig_runs):
+            nxt = sig_runs[i + 1]
+            if nxt["distraction"] and (nxt["start"] - r["end"]).total_seconds() <= 60:
+                ep_secs = 0.0
+                ep_target = nxt["target"]
+                j = i + 1
+                while j < len(sig_runs) and sig_runs[j]["distraction"] and (sig_runs[j]["start"] - sig_runs[j - 1]["end"]).total_seconds() <= 60:
+                    ep_secs += sig_runs[j]["seconds"]
+                    j += 1
+                if ep_secs >= 15.0:
+                    src = r["project"] if r["project"] != "Other" else r["app"]
+                    key = (src, ep_target)
+                    trig_counts[key] += 1
+                    trig_secs[key] += ep_secs
+                i = j
+                continue
+        i += 1
+
+    triggers = [
+        {"from": src, "to": dst, "count": cnt, "seconds": int(round(trig_secs[(src, dst)]))}
+        for (src, dst), cnt in sorted(trig_counts.items(), key=lambda kv: (-trig_secs[kv[0]], -kv[1]))[:5]
+    ]
+
+    # 4. Transparent Focus Score (0-100): 50% productive share + 35% deep work share + 15% low switching.
+    if active_seconds >= 300:
+        prod_ratio = min(1.0, productive_seconds / active_seconds)
+        deep_ratio = min(1.0, deep_work_seconds / max(1, productive_seconds))
+        calm_ratio = max(0.0, 1.0 - max(0.0, switches_per_hour - 4.0) / 24.0)
+        focus_score = int(round(50.0 * prod_ratio + 35.0 * deep_ratio + 15.0 * calm_ratio))
+    else:
+        focus_score = None
+
+    return {
+        "focus_score": focus_score,
+        "deep_work_seconds": deep_work_seconds,
+        "deep_work_blocks_count": len(deep_blocks),
+        "deep_work_blocks": deep_blocks,
+        "longest_focus_seconds": longest_focus_seconds,
+        "project_switches": project_switches,
+        "app_switches": app_switches,
+        "switches_per_hour": switches_per_hour,
+        "distraction_triggers": triggers,
     }
 
 
@@ -872,6 +1287,7 @@ def git_commits_for_day(d: date) -> dict[str, list[tuple[str, datetime, str]]]:
 
     out: dict[str, list[tuple[str, datetime, str]]] = {}
     seen_repos: set[Path] = set()
+    seen_commits: set[str] = set()
     candidates: list[Path] = []
 
     for root in load_watched_git_dirs():
@@ -891,6 +1307,7 @@ def git_commits_for_day(d: date) -> dict[str, list[tuple[str, datetime, str]]]:
         if repo in seen_repos:
             continue
         seen_repos.add(repo)
+        project = project_from_cwd(str(repo))
         try:
             r = subprocess.run(
                 ["git", "log", f"--since={since_arg}", f"--until={until_arg}",
@@ -908,13 +1325,16 @@ def git_commits_for_day(d: date) -> dict[str, list[tuple[str, datetime, str]]]:
             if len(parts) != 3:
                 continue
             sha, iso_ts, subj = parts
+            if sha in seen_commits:
+                continue
             try:
                 ts = datetime.fromisoformat(iso_ts).astimezone(LOCAL_TZ)
             except ValueError:
                 continue
+            seen_commits.add(sha)
             commits.append((sha, ts, subj))
         if commits:
-            out[repo.name] = commits
+            out.setdefault(project, []).extend(commits)
     return out
 
 
@@ -991,6 +1411,7 @@ def cc_sessions_for_day(d: date) -> list[dict]:
     return deduped
 
 
+
 def _read_session_intent(path: Path) -> dict | None:
     try:
         with path.open() as fh:
@@ -1026,6 +1447,611 @@ def _read_session_intent(path: Path) -> dict | None:
     return None
 
 
+def _clean_antigravity_prompt(text: str) -> str:
+    s = text.strip()
+    if s.startswith("<USER_REQUEST>"):
+        s = s[len("<USER_REQUEST>"):].strip()
+        if "</USER_REQUEST>" in s:
+            s = s.split("</USER_REQUEST>", 1)[0].strip()
+    return s
+
+
+def _read_antigravity_intent(path: Path, cid: str, cwd: str) -> dict | None:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if rec.get("type") != "USER_INPUT":
+                    continue
+                raw_text = rec.get("content") or ""
+                if not isinstance(raw_text, str):
+                    continue
+                text = _clean_antigravity_prompt(raw_text)
+                if not _is_real_human_intent(text):
+                    continue
+                ts_raw = rec.get("created_at")
+                if not ts_raw:
+                    continue
+                try:
+                    start_ts = parse_ts(ts_raw).astimezone(LOCAL_TZ)
+                except ValueError:
+                    continue
+                return {
+                    "kind": "agy",
+                    "session_id": cid,
+                    "start_ts": start_ts,
+                    "cwd": cwd,
+                    "project": project_from_cwd(cwd),
+                    "intent": _first_intent_line(text),
+                }
+    except OSError:
+        return None
+    return None
+
+
+def antigravity_sessions_for_day(d: date) -> list[dict]:
+    day_start_local = datetime.combine(d, dtime.min).astimezone(LOCAL_TZ)
+    day_end_local = day_start_local + timedelta(days=1)
+
+    out: list[dict] = []
+    for root in ANTIGRAVITY_HOMES:
+        db_path = root / "conversation_summaries.db"
+        brain = root / "brain"
+        if not db_path.exists() or not brain.is_dir():
+            continue
+        roots_cwd: dict[str, str] = {}
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            try:
+                cur = con.execute(
+                    "SELECT conversation_id, workspace_uris FROM conversation_summaries "
+                    "WHERE parent_conversation_id = '' AND nesting_depth = 0"
+                )
+                for cid, uris_raw in cur.fetchall():
+                    cwd = ""
+                    if uris_raw:
+                        try:
+                            uris = json.loads(uris_raw)
+                            if isinstance(uris, list) and uris and isinstance(uris[0], str):
+                                raw = uris[0]
+                                cwd = unquote(urlparse(raw).path) if raw.startswith("file://") else raw
+                        except json.JSONDecodeError:
+                            pass
+                    roots_cwd[cid] = cwd
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+
+        for cid, cwd in roots_cwd.items():
+            tp = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                mtime = datetime.fromtimestamp(tp.stat().st_mtime, tz=LOCAL_TZ)
+            except OSError:
+                continue
+            if mtime < day_start_local:
+                continue
+            session = _read_antigravity_intent(tp, cid, cwd)
+            if session is None:
+                continue
+            if day_start_local <= session["start_ts"] < day_end_local:
+                out.append(session)
+
+    seen: set[tuple] = set()
+    deduped = []
+    for s in sorted(out, key=lambda s: s["start_ts"]):
+        k = (s["project"], s["intent"], s["start_ts"].replace(microsecond=0))
+        if k in seen:
+            continue
+        seen.add(k)
+        deduped.append(s)
+    return deduped
+
+
+def _extract_codex_user_text(payload: dict) -> str:
+    if payload.get("type") == "user_message":
+        msg = payload.get("message")
+        return msg if isinstance(msg, str) else ""
+    if payload.get("type") == "message" and payload.get("role") == "user":
+        content = payload.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") in ("input_text", "text"):
+                    txt = item.get("text") or ""
+                    if isinstance(txt, str) and txt.strip() and not txt.lstrip().startswith("<"):
+                        return txt
+    return ""
+
+
+def _read_codex_intent(path: Path) -> dict | None:
+    session_id = path.stem
+    cwd = ""
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                kind = rec.get("type")
+                payload = rec.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if kind == "session_meta":
+                    if payload.get("thread_source") == "subagent" or isinstance(payload.get("source"), dict):
+                        return None
+                    session_id = payload.get("session_id") or payload.get("id") or session_id
+                    cwd = payload.get("cwd") or cwd
+                    continue
+                if kind == "turn_context":
+                    cwd = payload.get("cwd") or cwd
+                    continue
+                if kind in ("event_msg", "response_item"):
+                    text = _extract_codex_user_text(payload)
+                    if not text or not _is_real_human_intent(text):
+                        continue
+                    ts_raw = rec.get("timestamp")
+                    if not ts_raw:
+                        continue
+                    try:
+                        start_ts = parse_ts(ts_raw).astimezone(LOCAL_TZ)
+                    except ValueError:
+                        continue
+                    return {
+                        "kind": "cx",
+                        "session_id": session_id,
+                        "start_ts": start_ts,
+                        "cwd": cwd,
+                        "project": project_from_cwd(cwd),
+                        "intent": _first_intent_line(text),
+                    }
+    except OSError:
+        return None
+    return None
+
+
+def codex_sessions_for_day(d: date) -> list[dict]:
+    day_start_local = datetime.combine(d, dtime.min).astimezone(LOCAL_TZ)
+    day_end_local = day_start_local + timedelta(days=1)
+
+    out: list[dict] = []
+    for home in CODEX_HOMES:
+        roots = [home / "sessions" / f"{d.year:04d}" / f"{d.month:02d}" / f"{d.day:02d}",
+                 home / "archived_sessions"]
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for jsonl in root.glob("*.jsonl"):
+                try:
+                    mtime = datetime.fromtimestamp(jsonl.stat().st_mtime, tz=LOCAL_TZ)
+                except OSError:
+                    continue
+                if mtime < day_start_local:
+                    continue
+                session = _read_codex_intent(jsonl)
+                if session is None:
+                    continue
+                if day_start_local <= session["start_ts"] < day_end_local:
+                    out.append(session)
+
+    seen: set[tuple] = set()
+    deduped = []
+    for s in sorted(out, key=lambda s: s["start_ts"]):
+        k = (s["project"], s["intent"], s["start_ts"].replace(microsecond=0))
+        if k in seen:
+            continue
+        seen.add(k)
+        deduped.append(s)
+    return deduped
+
+
+# ---- AI Agent Leverage (compute time + token usage across all agents & subagents) ----
+
+
+def _parse_any_ts(raw) -> datetime | None:
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, (int, float)):
+            return datetime.fromtimestamp(raw, timezone.utc)
+        if isinstance(raw, str):
+            return parse_ts(raw).astimezone(timezone.utc)
+    except (ValueError, OSError):
+        return None
+    return None
+
+
+def _clip_seconds(start: datetime, end: datetime, win_start: datetime, win_end: datetime) -> float:
+    s = max(start, win_start)
+    e = min(end, win_end)
+    return max(0.0, (e - s).total_seconds())
+
+
+def _ai_usage_antigravity(day_start_utc: datetime, day_end_utc: datetime, day_start_local: datetime) -> list[dict]:
+    records: list[dict] = []
+    for root in ANTIGRAVITY_HOMES:
+        brain = root / "brain"
+        if not brain.is_dir():
+            continue
+        db_path = root / "conversation_summaries.db"
+        conv_ws: dict[str, str] = {}
+        conv_parent: dict[str, str] = {}
+        if db_path.exists():
+            try:
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+                try:
+                    for cid, uris_raw, parent_id in con.execute(
+                        "SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries"
+                    ).fetchall():
+                        cwd = ""
+                        if uris_raw:
+                            try:
+                                uris = json.loads(uris_raw)
+                                if isinstance(uris, list) and uris and isinstance(uris[0], str):
+                                    raw = uris[0]
+                                    cwd = unquote(urlparse(raw).path) if raw.startswith("file://") else raw
+                            except json.JSONDecodeError:
+                                pass
+                        conv_ws[cid] = cwd
+                        if parent_id:
+                            conv_parent[cid] = parent_id
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                pass
+
+        for tp in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+            try:
+                mtime = datetime.fromtimestamp(tp.stat().st_mtime, tz=LOCAL_TZ)
+            except OSError:
+                continue
+            if mtime < day_start_local:
+                continue
+            cid = tp.parent.parent.parent.name
+            cwd = conv_ws.get(cid, "")
+            if not cwd:
+                parent = conv_parent.get(cid)
+                seen_p = set()
+                while parent and parent not in seen_p and not cwd:
+                    seen_p.add(parent)
+                    cwd = conv_ws.get(parent, "")
+                    parent = conv_parent.get(parent)
+            proj = project_from_cwd(cwd)
+
+            compute = 0.0
+            turns = 0
+            in_tok = cache_tok = out_tok = 0
+            turn_start = turn_end = None
+            try:
+                with tp.open(encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if not line.strip():
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        ts = _parse_any_ts(rec.get("created_at"))
+                        if ts is None:
+                            continue
+                        kind = rec.get("type")
+                        has_tools = bool(rec.get("tool_calls"))
+                        if day_start_utc <= ts < day_end_utc and kind == "PLANNER_RESPONSE":
+                            in_tok += int(rec.get("input_tokens") or 0)
+                            cache_tok += int(rec.get("cache_read_tokens") or 0)
+                            out_tok += int(rec.get("output_tokens") or 0)
+                        if kind == "USER_INPUT" or (kind == "SYSTEM_MESSAGE" and turn_start is None):
+                            if turn_start is not None and turn_end is not None:
+                                c = _clip_seconds(turn_start, turn_end, day_start_utc, day_end_utc)
+                                if c > 0:
+                                    compute += c
+                                    turns += 1
+                            turn_start = turn_end = ts
+                        elif turn_start is not None:
+                            if ts < turn_start:
+                                continue
+                            if ts > turn_end:
+                                turn_end = ts
+                            if kind == "PLANNER_RESPONSE" and not has_tools:
+                                c = _clip_seconds(turn_start, turn_end, day_start_utc, day_end_utc)
+                                if c > 0:
+                                    compute += c
+                                    turns += 1
+                                turn_start = turn_end = None
+                if turn_start is not None and turn_end is not None:
+                    c = _clip_seconds(turn_start, turn_end, day_start_utc, day_end_utc)
+                    if c > 0:
+                        compute += c
+                        turns += 1
+            except OSError:
+                continue
+            if compute > 0 or in_tok or cache_tok or out_tok:
+                records.append({
+                    "agent": "antigravity",
+                    "project": proj,
+                    "compute_seconds": compute,
+                    "turns": turns,
+                    "input_tokens": in_tok,
+                    "cache_read_tokens": cache_tok,
+                    "output_tokens": out_tok,
+                    "subagent": bool(conv_parent.get(cid)),
+                })
+    return records
+
+
+def _ai_usage_codex(day_start_utc: datetime, day_end_utc: datetime, day_start_local: datetime) -> list[dict]:
+    records: list[dict] = []
+    seen_files: set[Path] = set()
+    target_day = day_start_local.date()
+    for home in CODEX_HOMES:
+        for base_dir in (home / "sessions", home / "archived_sessions"):
+            if not base_dir.is_dir():
+                continue
+            for path in base_dir.rglob("*.jsonl"):
+                # Skip rollouts dated strictly after target_day (format rollout-YYYY-MM-DD...)
+                name = path.name
+                if name.startswith("rollout-") and len(name) >= 18:
+                    try:
+                        if date.fromisoformat(name[8:18]) > target_day + timedelta(days=1):
+                            continue
+                    except ValueError:
+                        pass
+                rp = path.resolve()
+                if rp in seen_files:
+                    continue
+                try:
+                    mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=LOCAL_TZ)
+                except OSError:
+                    continue
+                if mtime < day_start_local:
+                    continue
+                seen_files.add(rp)
+                cwd = ""
+                is_sub = False
+                compute = 0.0
+                turns = 0
+                in_tok = cache_tok = out_tok = 0
+                turn_start = turn_end = None
+                prev_tot = None
+                try:
+                    with path.open(encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            if not line.strip():
+                                continue
+                            try:
+                                rec = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            kind = rec.get("type")
+                            payload = rec.get("payload")
+                            if not isinstance(payload, dict):
+                                continue
+                            if kind == "session_meta":
+                                is_sub = payload.get("thread_source") == "subagent" or isinstance(payload.get("source"), dict)
+                                cwd = payload.get("cwd") or cwd
+                                continue
+                            if kind == "turn_context":
+                                cwd = payload.get("cwd") or cwd
+                            ts = _parse_any_ts(rec.get("timestamp"))
+                            if ts is None:
+                                continue
+                            ev_type = payload.get("type") if kind == "event_msg" else None
+                            if ev_type == "token_count":
+                                info = payload.get("info")
+                                if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
+                                    tot = info["total_token_usage"]
+                                    t_in = int(tot.get("input_tokens") or 0)
+                                    t_cache = int(tot.get("cached_input_tokens") or 0)
+                                    t_out = int(tot.get("output_tokens") or 0)
+                                    if prev_tot is None:
+                                        d_in, d_cache, d_out = t_in, t_cache, t_out
+                                    else:
+                                        d_in = max(0, t_in - prev_tot[0])
+                                        d_cache = max(0, t_cache - prev_tot[1])
+                                        d_out = max(0, t_out - prev_tot[2])
+                                    prev_tot = (t_in, t_cache, t_out)
+                                    if day_start_utc <= ts < day_end_utc and (d_in or d_out):
+                                        uncached = max(0, d_in - d_cache)
+                                        in_tok += uncached
+                                        cache_tok += d_cache
+                                        out_tok += d_out
+                            if ev_type == "task_started":
+                                turn_id = str(payload.get("turn_id") or "")
+                                if turn_id.startswith("external-import-turn-"):
+                                    turn_start = turn_end = None
+                                    continue
+                                if turn_start is not None and turn_end is not None:
+                                    c = _clip_seconds(turn_start, turn_end, day_start_utc, day_end_utc)
+                                    if c > 0:
+                                        compute += c
+                                        turns += 1
+                                s_ts = _parse_any_ts(payload.get("started_at")) or ts
+                                turn_start = turn_end = s_ts
+                            elif turn_start is not None and kind in ("response_item", "event_msg", "turn_context"):
+                                e_ts = (_parse_any_ts(payload.get("completed_at")) or ts) if ev_type == "task_complete" else ts
+                                if e_ts >= turn_start and e_ts > turn_end:
+                                    turn_end = e_ts
+                                if ev_type in ("task_complete", "turn_aborted"):
+                                    c = _clip_seconds(turn_start, turn_end, day_start_utc, day_end_utc)
+                                    if c > 0:
+                                        compute += c
+                                        turns += 1
+                                    turn_start = turn_end = None
+                    if turn_start is not None and turn_end is not None:
+                        c = _clip_seconds(turn_start, turn_end, day_start_utc, day_end_utc)
+                        if c > 0:
+                            compute += c
+                            turns += 1
+                except OSError:
+                    continue
+                if compute > 0 or in_tok or cache_tok or out_tok:
+                    records.append({
+                        "agent": "codex",
+                        "project": project_from_cwd(cwd),
+                        "compute_seconds": compute,
+                        "turns": turns,
+                        "input_tokens": in_tok,
+                        "cache_read_tokens": cache_tok,
+                        "output_tokens": out_tok,
+                        "subagent": is_sub,
+                    })
+    return records
+
+
+def _ai_usage_claude(day_start_utc: datetime, day_end_utc: datetime, day_start_local: datetime) -> list[dict]:
+    records: list[dict] = []
+    for root in CC_PROJECTS_DIRS:
+        if not root.is_dir():
+            continue
+        for jsonl in root.rglob("*.jsonl"):
+            try:
+                mtime = datetime.fromtimestamp(jsonl.stat().st_mtime, tz=LOCAL_TZ)
+            except OSError:
+                continue
+            if mtime < day_start_local:
+                continue
+            is_sub = "/subagents/" in str(jsonl)
+            cwd = ""
+            msg_usage: dict[str, tuple[int, int, int]] = {}
+            timestamps: list[datetime] = []
+            try:
+                with jsonl.open(encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if not line.strip():
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not cwd and rec.get("cwd"):
+                            cwd = rec["cwd"]
+                        ts = _parse_any_ts(rec.get("timestamp"))
+                        if ts is None or not (day_start_utc <= ts < day_end_utc):
+                            continue
+                        rtype = rec.get("type")
+                        if rtype in ("user", "assistant", "progress"):
+                            timestamps.append(ts)
+                        if rtype == "assistant" and isinstance(rec.get("message"), dict):
+                            msg = rec["message"]
+                            usage = msg.get("usage")
+                            if isinstance(usage, dict):
+                                mid = msg.get("id") or f"anon:{len(msg_usage)}"
+                                u_in = int(usage.get("input_tokens") or 0) + int(usage.get("cache_creation_input_tokens") or 0)
+                                u_cache = int(usage.get("cache_read_input_tokens") or 0)
+                                u_out = int(usage.get("output_tokens") or 0)
+                                msg_usage[mid] = (u_in, u_cache, u_out)
+            except OSError:
+                continue
+            if not timestamps and not msg_usage:
+                continue
+            timestamps.sort()
+            compute = 0.0
+            turns = 0
+            if timestamps:
+                span_s = span_e = timestamps[0]
+                turns = 1
+                for ts in timestamps[1:]:
+                    if (ts - span_e).total_seconds() <= 300:
+                        span_e = ts
+                    else:
+                        compute += (span_e - span_s).total_seconds()
+                        span_s = span_e = ts
+                        turns += 1
+                compute += (span_e - span_s).total_seconds()
+            in_tok = sum(v[0] for v in msg_usage.values())
+            cache_tok = sum(v[1] for v in msg_usage.values())
+            out_tok = sum(v[2] for v in msg_usage.values())
+            if compute > 0 or in_tok or cache_tok or out_tok:
+                records.append({
+                    "agent": "claude",
+                    "project": project_from_cwd(cwd),
+                    "compute_seconds": compute,
+                    "turns": turns,
+                    "input_tokens": in_tok,
+                    "cache_read_tokens": cache_tok,
+                    "output_tokens": out_tok,
+                    "subagent": is_sub,
+                })
+    return records
+
+
+def ai_usage_for_day(d: date, active_seconds: int) -> dict:
+    day_start_local = datetime.combine(d, dtime.min).astimezone(LOCAL_TZ)
+    day_end_local = day_start_local + timedelta(days=1)
+    day_start_utc = day_start_local.astimezone(timezone.utc)
+    day_end_utc = day_end_local.astimezone(timezone.utc)
+
+    rows = (
+        _ai_usage_antigravity(day_start_utc, day_end_utc, day_start_local)
+        + _ai_usage_codex(day_start_utc, day_end_utc, day_start_local)
+        + _ai_usage_claude(day_start_utc, day_end_utc, day_start_local)
+    )
+    by_agent: dict[str, dict] = {}
+    by_project: dict[str, dict] = {}
+    tot_comp = 0.0
+    tot_in = tot_cache = tot_out = tot_turns = tot_sub_sessions = 0
+
+    for row in rows:
+        ag = row["agent"]
+        pr = row["project"]
+        comp = row["compute_seconds"]
+        in_t, cache_t, out_t = row["input_tokens"], row["cache_read_tokens"], row["output_tokens"]
+        tot_t = in_t + cache_t + out_t
+        tot_comp += comp
+        tot_in += in_t
+        tot_cache += cache_t
+        tot_out += out_t
+        tot_turns += row["turns"]
+        if row["subagent"]:
+            tot_sub_sessions += 1
+
+        a_entry = by_agent.setdefault(ag, {
+            "compute_seconds": 0.0, "turns": 0, "sessions": 0, "subagent_sessions": 0,
+            "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+        })
+        a_entry["compute_seconds"] += comp
+        a_entry["turns"] += row["turns"]
+        a_entry["sessions"] += 1
+        if row["subagent"]:
+            a_entry["subagent_sessions"] += 1
+        a_entry["input_tokens"] += in_t
+        a_entry["cache_read_tokens"] += cache_t
+        a_entry["output_tokens"] += out_t
+        a_entry["total_tokens"] += tot_t
+
+        p_entry = by_project.setdefault(pr, {"compute_seconds": 0.0, "turns": 0, "total_tokens": 0})
+        p_entry["compute_seconds"] += comp
+        p_entry["turns"] += row["turns"]
+        p_entry["total_tokens"] += tot_t
+
+    for entry in by_agent.values():
+        entry["compute_seconds"] = int(round(entry["compute_seconds"]))
+    for entry in by_project.values():
+        entry["compute_seconds"] = int(round(entry["compute_seconds"]))
+
+    tot_comp_int = int(round(tot_comp))
+    leverage = round(tot_comp / active_seconds, 2) if active_seconds >= 60 else 0.0
+    return {
+        "total_compute_seconds": tot_comp_int,
+        "leverage_ratio": leverage,
+        "turns": tot_turns,
+        "subagent_sessions": tot_sub_sessions,
+        "input_tokens": tot_in,
+        "cache_read_tokens": tot_cache,
+        "output_tokens": tot_out,
+        "total_tokens": tot_in + tot_cache + tot_out,
+        "by_agent": by_agent,
+        "by_project": by_project,
+    }
+
+
 # ---- Intent events grouped by project ----
 
 
@@ -1044,7 +2070,7 @@ def intent_events_by_project(
             })
     for s in cc_sessions:
         events[s["project"]].append({
-            "kind": "cc",
+            "kind": s.get("kind", "cc"),
             "ts": s["start_ts"],
             "text": s["intent"],
             "sha": s["session_id"][:8],
@@ -1064,7 +2090,7 @@ def all_intents_chronological(
         for sha, ts, subj in items:
             all_ev.append({"kind": "git", "ts": ts, "text": subj, "sha": sha, "project": repo_name})
     for s in cc_sessions:
-        all_ev.append({"kind": "cc", "ts": s["start_ts"], "text": s["intent"], "sha": s["session_id"][:8], "project": s["project"]})
+        all_ev.append({"kind": s.get("kind", "cc"), "ts": s["start_ts"], "text": s["intent"], "sha": s["session_id"][:8], "project": s["project"]})
     all_ev.sort(key=lambda e: e["ts"])
     return all_ev
 
@@ -1083,6 +2109,71 @@ def fmt_dur(seconds: int) -> str:
     return f"{h}h{rem:02d}m"
 
 
+def fmt_tokens(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}k"
+    return str(n)
+
+
+def _render_focus_line(agg: dict) -> str:
+    f = agg.get("focus") or {}
+    score = f.get("focus_score")
+    score_s = f"{score}/100" if score is not None else "N/A"
+    deep_s = fmt_dur(f.get("deep_work_seconds", 0))
+    blocks_n = f.get("deep_work_blocks_count", 0)
+    longest_s = fmt_dur(f.get("longest_focus_seconds", 0))
+    sw_h = f.get("switches_per_hour", 0.0)
+    ai = agg.get("ai_usage") or {}
+    ai_part = ""
+    if ai.get("total_compute_seconds", 0) > 0:
+        ai_part = (
+            f"  ai {C.magenta}{fmt_dur(ai['total_compute_seconds'])}{C.reset} "
+            f"({ai.get('leverage_ratio', 0.0):.1f}x, {fmt_tokens(ai.get('total_tokens', 0))} tok)"
+        )
+    return (
+        f"focus {C.cyan}{score_s}{C.reset}  "
+        f"deep {C.green}{deep_s}{C.reset} ({blocks_n}x)  "
+        f"longest {longest_s}  "
+        f"switches {sw_h:.1f}/h{ai_part}"
+    )
+
+
+def _render_ai_and_triggers(agg: dict) -> list[str]:
+    lines: list[str] = []
+    ai = agg.get("ai_usage") or {}
+    if ai.get("total_compute_seconds", 0) > 0 or ai.get("total_tokens", 0) > 0:
+        lines.append(f"{C.bold}=== ai leverage ==={C.reset}")
+        lines.append(
+            f"  compute {C.magenta}{fmt_dur(ai['total_compute_seconds'])}{C.reset} "
+            f"({ai.get('leverage_ratio', 0.0):.2f}x human)  "
+            f"turns {ai.get('turns', 0)}  subagents {ai.get('subagent_sessions', 0)}  "
+            f"tokens {fmt_tokens(ai.get('total_tokens', 0))} "
+            f"(in {fmt_tokens(ai.get('input_tokens', 0))}, cache {fmt_tokens(ai.get('cache_read_tokens', 0))}, out {fmt_tokens(ai.get('output_tokens', 0))})"
+        )
+        for ag, st in sorted(ai.get("by_agent", {}).items(), key=lambda kv: -kv[1]["compute_seconds"]):
+            lines.append(
+                f"    {ag:<14} {fmt_dur(st['compute_seconds']):>7}  "
+                f"turns {st['turns']:<4}  sess {st['sessions']} (sub {st['subagent_sessions']})  "
+                f"tok {fmt_tokens(st['total_tokens'])}"
+            )
+        lines.append("")
+
+    triggers = (agg.get("focus") or {}).get("distraction_triggers") or []
+    if triggers:
+        lines.append(f"{C.bold}=== distraction triggers ==={C.reset}")
+        for tr in triggers[:5]:
+            lines.append(
+                f"  {tr['from']} -> {C.red}{tr['to']}{C.reset}  "
+                f"{tr['count']}x ({fmt_dur(tr['seconds'])})"
+            )
+        lines.append("")
+    return lines
+
+
 def bar(frac: float, width: int = 20) -> str:
     filled = max(0, min(width, int(round(frac * width))))
     return "█" * filled + "·" * (width - filled)
@@ -1098,14 +2189,21 @@ def render_summary(day: date, agg: dict, intent_events: dict[str, list[dict]]) -
     dist = agg["distraction_seconds"]
     afk = agg["afk_seconds"]
     afk_str = fmt_dur(afk) if agg["has_afk_data"] else "N/A"
+    unknown = fmt_dur(agg["unattributed_seconds"]) if agg["has_afk_data"] else "N/A"
 
     lines.append(f"{C.bold}=== {day.isoformat()} ({weekday}) ==={C.reset}")
     lines.append(
         f"active {C.cyan}{fmt_dur(active)}{C.reset}  "
         f"productive {C.green}{fmt_dur(prod)}{C.reset}  "
         f"distraction {C.red if dist else C.gray}{fmt_dur(dist)}{C.reset}  "
-        f"afk {C.gray}{afk_str}{C.reset}"
+        f"afk {C.gray}{afk_str}{C.reset}  "
+        f"unattributed {C.yellow}{unknown}{C.reset}"
     )
+    lines.append(_render_focus_line(agg))
+    if agg["has_both_afk_sources"] and (agg["aw_active_input_afk_seconds"] or agg["input_active_aw_afk_seconds"]):
+        lines.append(afk_conflict_summary(agg))
+    if agg["chrome_without_tab_seconds"]:
+        lines.append(f"Chrome without tab data {fmt_dur(agg['chrome_without_tab_seconds'])}")
     lines.append("")
 
     # Projects with intent events
@@ -1131,7 +2229,18 @@ def render_summary(day: date, agg: dict, intent_events: dict[str, list[dict]]) -
             for ev in sorted(evs, key=lambda e: e["ts"]):
                 lines.append(_render_intent(ev))
 
+    extra = _render_ai_and_triggers(agg)
+    if extra:
+        lines.append("")
+        lines.extend(extra)
+
     return "\n".join(lines)
+
+
+def afk_conflict_summary(agg: dict) -> str:
+    return ("AFK disagreement: excluded (awatcher active/input idle) "
+            f"{fmt_dur(agg['aw_active_input_afk_seconds'])}, "
+            f"included (input active/awatcher idle) {fmt_dur(agg['input_active_aw_afk_seconds'])}")
 
 
 def render_short(day: date, agg: dict) -> str:
@@ -1139,12 +2248,28 @@ def render_short(day: date, agg: dict) -> str:
     active = fmt_dur(agg["active_seconds"])
     prod = fmt_dur(agg["productive_seconds"])
     dist = fmt_dur(agg["distraction_seconds"])
+    unknown = fmt_dur(agg["unattributed_seconds"]) if agg["has_afk_data"] else "N/A"
 
     projs = " | ".join(
         f"{p} {fmt_dur(s)}" for p, s in agg["by_project"].most_common()
     )
 
-    line1 = f"{C.bold}{day.isoformat()} ({weekday}){C.reset}  active {C.cyan}{active}{C.reset}  productive {C.green}{prod}{C.reset}  distraction {C.red}{dist}{C.reset}"
+    f = agg.get("focus") or {}
+    ai = agg.get("ai_usage") or {}
+    score_s = f"{f['focus_score']}" if f.get("focus_score") is not None else "N/A"
+    deep_s = fmt_dur(f.get("deep_work_seconds", 0))
+    ai_s = f"  ai {fmt_dur(ai['total_compute_seconds'])} ({ai.get('leverage_ratio', 0.0):.1f}x)" if ai.get("total_compute_seconds", 0) > 0 else ""
+
+    line1 = (
+        f"{C.bold}{day.isoformat()} ({weekday}){C.reset}  active {C.cyan}{active}{C.reset}  "
+        f"productive {C.green}{prod}{C.reset}  distraction {C.red}{dist}{C.reset}  "
+        f"focus {C.cyan}{score_s}{C.reset}  deep {C.green}{deep_s}{C.reset}{ai_s}  "
+        f"unattributed {C.yellow}{unknown}{C.reset}"
+    )
+    if agg["has_both_afk_sources"] and (agg["aw_active_input_afk_seconds"] or agg["input_active_aw_afk_seconds"]):
+        line1 += "  " + afk_conflict_summary(agg)
+    if agg["chrome_without_tab_seconds"]:
+        line1 += f"  Chrome without tab data {fmt_dur(agg['chrome_without_tab_seconds'])}"
     line2 = f"  {projs}" if projs else ""
     return line1 + ("\n" + line2 if line2 else "")
 
@@ -1153,6 +2278,10 @@ def _render_intent(ev: dict) -> str:
     t = ev["ts"].strftime("%H:%M")
     if ev["kind"] == "git":
         return f"  {C.gray}{t}{C.reset}  {C.yellow}git{C.reset} {ev['text'][:80]}"
+    elif ev["kind"] == "agy":
+        return f"  {C.gray}{t}{C.reset}  {C.magenta}agy{C.reset} {ev['text']}"
+    elif ev["kind"] == "cx":
+        return f"  {C.gray}{t}{C.reset}  {C.blue}cx{C.reset}  {ev['text']}"
     else:
         return f"  {C.gray}{t}{C.reset}  {C.cyan}cc{C.reset}  {ev['text']}"
 
@@ -1208,14 +2337,21 @@ def render_chronological(day: date, agg: dict, segments: list[dict],
     dist = agg["distraction_seconds"]
     afk = agg["afk_seconds"]
     afk_str = fmt_dur(afk) if agg["has_afk_data"] else "N/A"
+    unknown = fmt_dur(agg["unattributed_seconds"]) if agg["has_afk_data"] else "N/A"
 
     lines.append(f"{C.bold}=== {day.isoformat()} ({weekday}) ==={C.reset}")
     lines.append(
         f"active {C.cyan}{fmt_dur(active)}{C.reset}  "
         f"productive {C.green}{fmt_dur(prod)}{C.reset}  "
         f"distraction {C.red if dist else C.gray}{fmt_dur(dist)}{C.reset}  "
-        f"afk {C.gray}{afk_str}{C.reset}"
+        f"afk {C.gray}{afk_str}{C.reset}  "
+        f"unattributed {C.yellow}{unknown}{C.reset}"
     )
+    lines.append(_render_focus_line(agg))
+    if agg["has_both_afk_sources"] and (agg["aw_active_input_afk_seconds"] or agg["input_active_aw_afk_seconds"]):
+        lines.append(afk_conflict_summary(agg))
+    if agg["chrome_without_tab_seconds"]:
+        lines.append(f"Chrome without tab data {fmt_dur(agg['chrome_without_tab_seconds'])}")
     lines.append("")
 
     intent_map = assign_intents_to_segments(segments, intents)
@@ -1269,6 +2405,7 @@ def render_chronological(day: date, agg: dict, segments: list[dict],
         lines.append("")
 
     if full:
+        lines.extend(_render_ai_and_triggers(agg))
         # Top apps
         if agg["by_app"]:
             lines.append(f"{C.bold}=== apps ==={C.reset}")
@@ -1311,10 +2448,19 @@ def render_json(day: date, agg: dict, intent_events: dict[str, list[dict]]) -> s
     out = {
         "date": day.isoformat(),
         "active_seconds": agg["active_seconds"],
+        "total_active_seconds": agg["total_active_seconds"],
+        "unattributed_seconds": agg["unattributed_seconds"],
+        "longest_gap_seconds": agg["longest_gap_seconds"],
         "afk_seconds": agg["afk_seconds"],
         "has_afk_data": agg["has_afk_data"],
+        "has_both_afk_sources": agg["has_both_afk_sources"],
+        "aw_active_input_afk_seconds": agg["aw_active_input_afk_seconds"],
+        "input_active_aw_afk_seconds": agg["input_active_aw_afk_seconds"],
         "productive_seconds": agg["productive_seconds"],
         "distraction_seconds": agg["distraction_seconds"],
+        "chrome_without_tab_seconds": agg["chrome_without_tab_seconds"],
+        "focus": agg.get("focus"),
+        "ai_usage": agg.get("ai_usage"),
         "by_project": [
             {"name": p, "seconds": s} for p, s in agg["by_project"].most_common()
         ],
@@ -1355,20 +2501,17 @@ def build_report_for(day: date) -> tuple[dict, dict[str, list[dict]], list[dict]
     day_end_utc = day_end_local.astimezone(timezone.utc)
 
     window_events = fetch_events(WINDOW, day_start_local, day_end_local)
-    # Merge AFK signals from both watchers — either one says not-afk = active.
-    # afk-input is more reliable post-boot; awatcher-afk catches some Wayland
-    # edge cases afk-input misses. Union is defensive.
+    # Input status decides where recorded; awatcher fills missing input spans.
     afk_events = (
-        fetch_events(AFK, day_start_local, day_end_local)
-        + fetch_events(AFK_INPUT, day_start_local, day_end_local)
+        [dict(event, _afk_source="awatcher")
+         for event in fetch_events(AFK, day_start_local, day_end_local)]
+        + [dict(event, _afk_source="input")
+           for event in fetch_events(AFK_INPUT, day_start_local, day_end_local)]
     )
     chrome_events = dedup_events(
         fetch_events(CHROME, day_start_local, day_end_local),
         ("url",),
     )
-    chrome_events = [e for e in chrome_events
-                     if not (e.get("data", {}).get("url", "").startswith("chrome://newtab")
-                             or e.get("data", {}).get("url", "") == "newtab")]
     cc_events = fetch_cc_events(day_start_local, day_end_local)
 
     agg = aggregate_proportional(
@@ -1399,8 +2542,10 @@ def build_report_for(day: date) -> tuple[dict, dict[str, list[dict]], list[dict]
             merged.append(seg)
     segments = merged
 
+    agg["ai_usage"] = ai_usage_for_day(day, agg["active_seconds"])
+
     commits = git_commits_for_day(day)
-    cc_sessions = cc_sessions_for_day(day)
+    cc_sessions = cc_sessions_for_day(day) + antigravity_sessions_for_day(day) + codex_sessions_for_day(day)
     intent_events = intent_events_by_project(commits, cc_sessions)
     intents = all_intents_chronological(commits, cc_sessions)
 
@@ -1413,7 +2558,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--date", type=str, default=None, help="YYYY-MM-DD (default: today)")
-    ap.add_argument("--json", action="store_true", help="compact JSON for DMS widget")
+    ap.add_argument("--json", action="store_true", help="machine-readable JSON for Waybar")
     ap.add_argument("--short", action="store_true", help="one-liner summary")
     ap.add_argument("--timeline", action="store_true", help="chronological day narrative")
     ap.add_argument("--full", action="store_true", help="timeline + apps + web breakdowns")

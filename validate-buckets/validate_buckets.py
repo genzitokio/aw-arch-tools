@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import time
+from pathlib import Path
 import socket
 import sys
 import urllib.error
@@ -28,9 +31,9 @@ SCHEMAS = {
         "required": {"app": str, "title": str},
         "active": True,
         # Window watcher extends a single live heartbeat every second; anything
-        # > ~2min means the watcher is wedged (e.g. stale wayland toplevel
+        # > 1min means the watcher is wedged (e.g. stale wayland toplevel
         # handles → "Current window is unknown" loop). Catch it fast.
-        "max_idle": 120,
+        "max_idle": 60,
     },
     f"aw-watcher-afk_{HOST}": {
         "required": {"status": str},
@@ -72,6 +75,44 @@ SCHEMAS = {
     },
 }
 
+# A service heartbeat distinguishes an idle source from a stuck poll loop.
+CODEX_STATE = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "aw-watcher-codex"
+if CODEX_STATE.exists():
+    SCHEMAS[f"aw-watcher-codex_{HOST}"] = {
+        "required": {"sessionId": str, "turnId": str, "cwd": str, "instance": str},
+        "enum": {"instance": {"codex"}}, "active": False, "allow_empty": True,
+    }
+
+ANTIGRAVITY_STATE = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "aw-watcher-antigravity"
+if ANTIGRAVITY_STATE.exists():
+    SCHEMAS[f"aw-watcher-antigravity_{HOST}"] = {
+        "required": {"sessionId": str, "turnId": str, "cwd": str, "instance": str},
+        "enum": {"instance": {"antigravity"}}, "active": False, "allow_empty": True,
+    }
+
+
+def runtime_health():
+    errors = []
+    checks = []
+    if CODEX_STATE.exists():
+        checks.append((CODEX_STATE / "health.json", 180))
+    if ANTIGRAVITY_STATE.exists():
+        checks.append((ANTIGRAVITY_STATE / "health.json", 180))
+    git_health = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"aw-watcher-git-{os.getuid()}.json"
+    if (Path.home() / ".config/activitywatch/aw-watcher-git/aw-watcher-git.toml").exists():
+        checks.append((git_health, 900))
+    for path, max_age in checks:
+        try:
+            state = json.loads(path.read_text())
+            if time.time() - state["checked_at"] > max_age:
+                errors.append(f"poll loop stale: {path.parent.name}/{path.name}")
+            if state.get("failures"):
+                errors.append(f"unprocessed rollouts ({path.parent.name}): {len(state['failures'])}")
+        except (OSError, ValueError, KeyError):
+            errors.append(f"missing or invalid poll health: {path}")
+    return errors
+
+
 ENVELOPE = {"id": int, "timestamp": str, "duration": (int, float)}
 
 
@@ -91,7 +132,7 @@ def validate(bucket: str, schema: dict, limit: int) -> tuple[list[str], float | 
         return [f"bucket unreachable: {e}"], None
 
     if not events:
-        return ["empty bucket"], None
+        return ([] if schema.get("allow_empty") else ["empty bucket"]), None
 
     for e in events:
         for f, t in ENVELOPE.items():
@@ -145,6 +186,9 @@ def main() -> int:
         else:
             print("    OK")
 
+    for error in runtime_health():
+        total += 1
+        print(f"• watcher poll loops\n    [FAIL] {error}")
     return 1 if args.exit_nonzero and total else 0
 
 
