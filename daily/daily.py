@@ -312,10 +312,10 @@ def afk_conflicts(afk_events: list[dict], day_start: datetime, day_end: datetime
     input_events = [event for event in afk_events if event.get("_afk_source") == "input"]
     if not aw or not input_events:
         return 0.0, 0.0, False
-    aw_active = recorded_not_afk_intervals(aw, day_start, day_end)
-    input_active = recorded_not_afk_intervals(input_events, day_start, day_end)
     aw_idle = explicit_afk_intervals(aw, day_start, day_end)
     input_idle = explicit_afk_intervals(input_events, day_start, day_end)
+    aw_active = uncovered_intervals(recorded_not_afk_intervals(aw, day_start, day_end), aw_idle)
+    input_active = uncovered_intervals(recorded_not_afk_intervals(input_events, day_start, day_end), input_idle)
     return (overlapping_seconds(aw_active, input_idle),
             overlapping_seconds(input_active, aw_idle), True)
 

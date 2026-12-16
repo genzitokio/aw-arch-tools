@@ -99,6 +99,22 @@ class WindowAccountingTest(unittest.TestCase):
         self.assertEqual(result["total_active_seconds"], 40)
         self.assertEqual(result["afk_seconds"], 20)
 
+    def test_afk_conflicts_ignore_self_overlapping_backdated_tails(self):
+        windows = [self.event(0, 60, {"app": "code", "title": "alpha - Visual Studio Code"})]
+        afk = [
+            dict(self.event(0, 30, {"status": "not-afk"}), _afk_source="awatcher"),
+            dict(self.event(30, 30, {"status": "afk"}), _afk_source="awatcher"),
+            dict(self.event(0, 50, {"status": "not-afk"}), _afk_source="input"),
+            dict(self.event(30, 30, {"status": "afk"}), _afk_source="input"),
+        ]
+        result = report.aggregate_proportional(
+            windows, [], [], afk, self.start, self.start + timedelta(seconds=60)
+        )
+        self.assertEqual(result["total_active_seconds"], 30)
+        self.assertEqual(result["afk_seconds"], 30)
+        self.assertEqual(result["aw_active_input_afk_seconds"], 0)
+        self.assertEqual(result["input_active_aw_afk_seconds"], 0)
+
     def test_relocated_projects_and_worktree_share_project_name(self):
         home = str(Path.home())
         self.assertEqual(report.project_from_cwd(home + "/Projects/flov"), "flov")

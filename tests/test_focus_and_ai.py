@@ -29,20 +29,25 @@ except ModuleNotFoundError:
 
 @unittest.skipIf(afk_mod is None, 'requires evdev and aw_client venv')
 class AfkInputBackdateTest(unittest.TestCase):
-    def test_idle_transition_backdates_afk_to_last_input(self):
+    def _make_watcher(self):
         sent = []
 
         class FakeClient:
             def heartbeat(self, bucket, event, pulsetime=0, queued=True):
-                sent.append((event.timestamp, event.duration.total_seconds(), event.data['status']))
+                sent.append((event.timestamp, event.duration.total_seconds(), event.data['status'], pulsetime))
 
-        watcher = afk_mod.AfkInputWatcher(FakeClient())
-        watcher.last_input_boottime = 1000.0
+        return afk_mod.AfkInputWatcher(FakeClient()), sent
+
+    def test_idle_transition_backdates_afk_without_overlapping_not_afk(self):
+        watcher, sent = self._make_watcher()
+        watcher.last_input_boottime = 900.0
         t0 = datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc)
 
+        # Before first real input (e.g. boot before login): stays afk, no phantom not-afk
+        watcher.handle_tick(False, 950.0, t0 - timedelta(seconds=50))
         # Active tick at 1000.0
         watcher.handle_tick(True, 1000.0, t0)
-        # 299s later: still not-afk
+        # 299s later: no trailing not-afk heartbeat emitted
         watcher.handle_tick(False, 1299.0, t0 + timedelta(seconds=299))
         # 300s later: transitions to afk and backdates by 300s to t0
         watcher.handle_tick(False, 1300.0, t0 + timedelta(seconds=300))
@@ -51,14 +56,17 @@ class AfkInputBackdateTest(unittest.TestCase):
         # 310s later: user resumes input
         watcher.handle_tick(True, 1310.0, t0 + timedelta(seconds=310))
 
-        self.assertEqual(sent[0], (t0, 0.0, 'not-afk'))
-        self.assertEqual(sent[1], (t0 + timedelta(seconds=299), 0.0, 'not-afk'))
-        self.assertEqual(sent[2], (t0, 300.0, 'afk'))
-        self.assertEqual(sent[3], (t0 + timedelta(seconds=305), 0.0, 'afk'))
-        self.assertEqual(sent[4], (t0 + timedelta(seconds=310), 0.0, 'afk'))
-        self.assertEqual(sent[5], (t0 + timedelta(seconds=310), 0.0, 'not-afk'))
+        self.assertEqual(sent, [
+            (t0 - timedelta(seconds=50), 0.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+            (t0, 0.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+            (t0, 0.0, 'not-afk', afk_mod.ACTIVE_PULSETIME),
+            (t0, 300.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+            (t0 + timedelta(seconds=305), 0.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+            (t0 + timedelta(seconds=310), 0.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+            (t0 + timedelta(seconds=310), 0.0, 'not-afk', afk_mod.ACTIVE_PULSETIME),
+        ])
 
-        # Verify daily.py subtracts the backdated 300s from not-afk cleanly
+        # Verify daily.py still subtracts legacy overlapping backdated 300s cleanly
         day_s = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
         day_e = datetime(2026, 11, 29, 11, 0, 0, tzinfo=timezone.utc)
         inp_events = [
@@ -70,6 +78,35 @@ class AfkInputBackdateTest(unittest.TestCase):
         active_iv = daily.build_not_afk_intervals(inp_events, day_s, day_e)
         total_active = sum((e - s).total_seconds() for s, e in active_iv)
         self.assertEqual(total_active, 600.0)
+
+    def test_short_pause_bridges_via_active_pulsetime(self):
+        watcher, sent = self._make_watcher()
+        t0 = datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc)
+
+        watcher.handle_tick(True, 1000.0, t0)
+        watcher.handle_tick(False, 1200.0, t0 + timedelta(seconds=200))
+        watcher.handle_tick(True, 1250.0, t0 + timedelta(seconds=250))
+
+        self.assertEqual(sent, [
+            (t0, 0.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+            (t0, 0.0, 'not-afk', afk_mod.ACTIVE_PULSETIME),
+            (t0 + timedelta(seconds=250), 0.0, 'not-afk', afk_mod.ACTIVE_PULSETIME),
+        ])
+        self.assertGreater(afk_mod.ACTIVE_PULSETIME, 250)
+
+    def test_suspend_wake_with_immediate_input_records_afk_gap(self):
+        watcher, sent = self._make_watcher()
+        t0 = datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc)
+
+        watcher.handle_tick(True, 1000.0, t0)
+        sent.clear()
+        # Wake 1h later and immediately press a key on the first tick
+        watcher.handle_tick(True, 4600.0, t0 + timedelta(seconds=3600))
+
+        self.assertEqual(sent, [
+            (t0, 3600.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+            (t0 + timedelta(seconds=3600), 0.0, 'not-afk', afk_mod.ACTIVE_PULSETIME),
+        ])
 
 
 class FocusAndCategoriesTest(unittest.TestCase):

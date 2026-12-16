@@ -38,10 +38,11 @@ CLIENT_NAME = "aw-watcher-afk-input"
 BUCKET_ID = f"{CLIENT_NAME}_{HOST}"
 BUCKET_TYPE = "afkstatus"
 
-IDLE_TIMEOUT = 300  # seconds — same as aw-awatcher --idle-timeout 300
-HEARTBEAT_PULSETIME = 10  # seconds — how long aw-server merges same-status events
-DEVICE_RESCAN_INTERVAL = 60  # seconds — how often to rescan /dev/input
-TICK_INTERVAL = 1.0  # seconds — heartbeat tick
+IDLE_TIMEOUT = 300  # seconds - same as aw-awatcher --idle-timeout 300
+HEARTBEAT_PULSETIME = 10  # seconds - how long aw-server merges afk heartbeats
+ACTIVE_PULSETIME = IDLE_TIMEOUT + HEARTBEAT_PULSETIME  # bridges pauses < IDLE_TIMEOUT
+DEVICE_RESCAN_INTERVAL = 60  # seconds - how often to rescan /dev/input
+TICK_INTERVAL = 1.0  # seconds - heartbeat tick
 
 # evdev capability bits we accept as "real user input"
 EV_KEY = evdev.ecodes.EV_KEY
@@ -146,7 +147,8 @@ class AfkInputWatcher:
         self.client = client
         self.devices: dict[str, evdev.InputDevice] = {}
         self.last_input_boottime = boottime()
-        self.is_idle = False  # start as not-idle, same as aw-awatcher
+        self.last_input_utc: datetime | None = None
+        self.is_idle = True  # stay idle until real input arrives (no phantom boot active time)
         self.next_rescan = 0.0
         self._stopping = False
 
@@ -219,28 +221,47 @@ class AfkInputWatcher:
     def handle_tick(self, had_input: bool, now_bt: float, now_utc: datetime):
         """Process one tick of input state and emit heartbeats.
 
-        When transitioning from not-afk to afk after IDLE_TIMEOUT (or after
-        system suspend where CLOCK_BOOTTIME jumped), backdate the opening afk
-        event to last_input so the idle window is not miscounted as active work.
+        While active, emit not-afk only on ticks with real input using
+        ACTIVE_PULSETIME (> IDLE_TIMEOUT), so short pauses merge on resume
+        while idle transitions never leave a trailing not-afk tail overlapping
+        the backdated afk event. Check IDLE_TIMEOUT before handling input so
+        waking from suspend with an immediate keypress still records the sleep
+        gap as afk.
         """
-        if had_input:
-            self.last_input_boottime = now_bt
-            if self.is_idle:
-                log.info("not-afk (input resumed)")
-                self.heartbeat("afk", timestamp=now_utc, duration=0.0)
-                self.is_idle = False
-            self.heartbeat("not-afk", timestamp=now_utc, duration=0.0)
-            return
-
+        emitted_afk_now = False
         seconds_idle = max(0.0, now_bt - self.last_input_boottime)
         if not self.is_idle and seconds_idle >= IDLE_TIMEOUT:
             log.info("afk (no input for %ds)", int(seconds_idle))
             self.is_idle = True
-            afk_start = now_utc - timedelta(seconds=seconds_idle)
-            self.heartbeat("afk", timestamp=afk_start, duration=seconds_idle)
+            if self.last_input_utc is not None and self.last_input_utc <= now_utc:
+                afk_start = self.last_input_utc
+                afk_duration = (now_utc - afk_start).total_seconds()
+            else:
+                afk_start = now_utc - timedelta(seconds=seconds_idle)
+                afk_duration = seconds_idle
+            self.heartbeat("afk", timestamp=afk_start, duration=afk_duration)
+            if not had_input:
+                return
+            emitted_afk_now = True
+
+        if had_input:
+            self.last_input_boottime = now_bt
+            self.last_input_utc = now_utc
+            if self.is_idle:
+                log.info("not-afk (input resumed)")
+                if not emitted_afk_now:
+                    self.heartbeat("afk", timestamp=now_utc, duration=0.0)
+                self.is_idle = False
+            self.heartbeat(
+                "not-afk",
+                timestamp=now_utc,
+                duration=0.0,
+                pulsetime=ACTIVE_PULSETIME,
+            )
             return
 
-        self.heartbeat("afk" if self.is_idle else "not-afk", timestamp=now_utc, duration=0.0)
+        if self.is_idle:
+            self.heartbeat("afk", timestamp=now_utc, duration=0.0)
 
     def run(self):
         signal.signal(signal.SIGTERM, self.stop)
