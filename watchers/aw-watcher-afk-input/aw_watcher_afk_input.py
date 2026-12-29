@@ -40,6 +40,7 @@ BUCKET_TYPE = "afkstatus"
 
 IDLE_TIMEOUT = 300  # seconds - same as aw-awatcher --idle-timeout 300
 HEARTBEAT_PULSETIME = 10  # seconds - how long aw-server merges afk heartbeats
+SUSPEND_GAP_THRESHOLD = 60  # seconds - tick gap while idle indicating suspend/resume
 ACTIVE_PULSETIME = IDLE_TIMEOUT + HEARTBEAT_PULSETIME  # bridges pauses < IDLE_TIMEOUT
 DEVICE_RESCAN_INTERVAL = 60  # seconds - how often to rescan /dev/input
 TICK_INTERVAL = 1.0  # seconds - heartbeat tick
@@ -148,6 +149,8 @@ class AfkInputWatcher:
         self.devices: dict[str, evdev.InputDevice] = {}
         self.last_input_boottime = boottime()
         self.last_input_utc: datetime | None = None
+        self.last_tick_boottime: float | None = None
+        self.last_tick_utc: datetime | None = None
         self.is_idle = True  # stay idle until real input arrives (no phantom boot active time)
         self.next_rescan = 0.0
         self._stopping = False
@@ -230,7 +233,23 @@ class AfkInputWatcher:
         """
         emitted_afk_now = False
         seconds_idle = max(0.0, now_bt - self.last_input_boottime)
-        if not self.is_idle and seconds_idle >= IDLE_TIMEOUT:
+        if (
+            self.is_idle
+            and self.last_tick_boottime is not None
+            and self.last_tick_utc is not None
+            and (now_bt - self.last_tick_boottime) > SUSPEND_GAP_THRESHOLD
+        ):
+            tick_gap = max(0.0, now_bt - self.last_tick_boottime)
+            if self.last_tick_utc <= now_utc:
+                sleep_start = self.last_tick_utc
+                sleep_dur = (now_utc - sleep_start).total_seconds()
+            else:
+                sleep_start = now_utc - timedelta(seconds=tick_gap)
+                sleep_dur = tick_gap
+            log.info("afk (bridged %ds suspend gap while idle)", int(sleep_dur))
+            self.heartbeat("afk", timestamp=sleep_start, duration=sleep_dur)
+            emitted_afk_now = True
+        elif not self.is_idle and seconds_idle >= IDLE_TIMEOUT:
             log.info("afk (no input for %ds)", int(seconds_idle))
             self.is_idle = True
             if self.last_input_utc is not None and self.last_input_utc <= now_utc:
@@ -241,8 +260,13 @@ class AfkInputWatcher:
                 afk_duration = seconds_idle
             self.heartbeat("afk", timestamp=afk_start, duration=afk_duration)
             if not had_input:
+                self.last_tick_boottime = now_bt
+                self.last_tick_utc = now_utc
                 return
             emitted_afk_now = True
+
+        self.last_tick_boottime = now_bt
+        self.last_tick_utc = now_utc
 
         if had_input:
             self.last_input_boottime = now_bt
@@ -260,7 +284,7 @@ class AfkInputWatcher:
             )
             return
 
-        if self.is_idle:
+        if self.is_idle and not emitted_afk_now:
             self.heartbeat("afk", timestamp=now_utc, duration=0.0)
 
     def run(self):

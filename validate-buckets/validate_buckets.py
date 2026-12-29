@@ -21,7 +21,7 @@ import socket
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 AW_BASE = "http://localhost:5600/api/0"
 HOST = socket.gethostname()
@@ -113,6 +113,62 @@ def runtime_health():
     return errors
 
 
+def _event_end(event: dict) -> datetime:
+    start = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+    return start + timedelta(seconds=float(event.get("duration", 0)))
+
+
+def cross_bucket_checks(
+    window_events: list[dict],
+    chrome_events: list[dict],
+    afk_input_events: list[dict],
+    now: datetime | None = None,
+) -> list[str]:
+    """Detect silent failures invisible to single-bucket freshness checks."""
+    now = now or datetime.now(timezone.utc)
+    errors: list[str] = []
+
+    recent_chrome_secs = 0.0
+    latest_chrome_win_age: float | None = None
+    for ev in window_events:
+        if ev.get("data", {}).get("app") != "google-chrome":
+            continue
+        end = _event_end(ev)
+        age = (now - end).total_seconds()
+        if age <= 600:
+            recent_chrome_secs += float(ev.get("duration", 0))
+            if latest_chrome_win_age is None or age < latest_chrome_win_age:
+                latest_chrome_win_age = age
+    if recent_chrome_secs >= 30.0 and latest_chrome_win_age is not None and latest_chrome_win_age <= 300:
+        if not chrome_events:
+            errors.append("chrome extension stale: google-chrome active but web bucket empty")
+        else:
+            web_age = (now - _event_end(chrome_events[0])).total_seconds()
+            if web_age > 600:
+                errors.append(
+                    f"chrome extension stale: {web_age:.0f}s since last tab event while google-chrome was active"
+                )
+
+    if afk_input_events:
+        latest_afk = afk_input_events[0]
+        afk_status = latest_afk.get("data", {}).get("status")
+        afk_dur = float(latest_afk.get("duration", 0))
+        afk_age = (now - _event_end(latest_afk)).total_seconds()
+        if afk_status == "afk" and afk_age <= 120 and afk_dur >= 600:
+            recent_apps: list[str] = []
+            for ev in window_events:
+                if (now - _event_end(ev)).total_seconds() <= 300:
+                    app = ev.get("data", {}).get("app", "")
+                    if app and (not recent_apps or recent_apps[-1] != app):
+                        recent_apps.append(app)
+            if len(set(recent_apps)) >= 2 and len(recent_apps) >= 3:
+                errors.append(
+                    f"afk-input split-brain: status=afk for {afk_dur:.0f}s while window switched across {len(set(recent_apps))} apps in last 5m"
+                )
+
+    return errors
+
+
 ENVELOPE = {"id": int, "timestamp": str, "duration": (int, float)}
 
 
@@ -174,8 +230,14 @@ def main() -> int:
     args = ap.parse_args()
 
     total = 0
+    fetched: dict[str, list[dict]] = {}
     for bucket, schema in SCHEMAS.items():
         errors, age = validate(bucket, schema, args.last)
+        if bucket in (f"aw-watcher-window_{HOST}", f"aw-watcher-web-chrome_{HOST}", f"aw-watcher-afk-input_{HOST}"):
+            try:
+                fetched[bucket] = fetch_events(bucket, min(args.last, 30))
+            except Exception:
+                fetched[bucket] = []
         print(f"• {bucket}")
         if age is not None:
             print(f"    age_from_end: {age:.0f}s")
@@ -185,6 +247,14 @@ def main() -> int:
                 print(f"    [FAIL] {e}")
         else:
             print("    OK")
+
+    for error in cross_bucket_checks(
+        fetched.get(f"aw-watcher-window_{HOST}", []),
+        fetched.get(f"aw-watcher-web-chrome_{HOST}", []),
+        fetched.get(f"aw-watcher-afk-input_{HOST}", []),
+    ):
+        total += 1
+        print(f"• cross-bucket checks\n    [FAIL] {error}")
 
     for error in runtime_health():
         total += 1

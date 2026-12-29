@@ -195,6 +195,33 @@ class BackfillPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.plan_backfill({42:self.event(sid='different')}, {42:self.event()})
 
+    def test_unclosed_turn_idle_gap_is_capped(self):
+        state = {}
+        w.consume(state, rec('session_meta', {'id': 's1', 'cwd': '/project', 'source': 'cli'}))
+        e1 = w.consume(state, rec('event_msg', {'type': 'task_started', 'turn_id': 't1'}, 0))
+        e2 = w.consume(state, rec('response_item', {'type': 'message'}, 20))
+        late = {'type': 'response_item', 'timestamp': '2026-09-08T11:05:00Z', 'payload': {'type': 'message'}}
+        e3 = w.consume(state, late)
+        self.assertEqual(e1['duration'], 0)
+        self.assertEqual(e2['duration'], 20)
+        self.assertIsNone(e3)
+        self.assertNotIn('turn', state)
+
+    def test_zst_rollout_read_and_discovery(self):
+        if w._stdlib_zstd is None:
+            self.skipTest('stdlib compression.zstd not available')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'sessions'
+            day_dir = root / '2026' / '12' / '15'
+            day_dir.mkdir(parents=True)
+            zpath = day_dir / 'rollout-1.jsonl.zst'
+            raw = b''.join(json.dumps(r).encode() + b'\n' for r in records())
+            zpath.write_bytes(w._stdlib_zstd.compress(raw))
+            with patch.object(w, 'ROOTS', (root,)):
+                self.assertEqual(w.discover_rollouts(), [zpath])
+            events = w.read_tail(zpath, {})
+            self.assertEqual([e['duration'] for e in events], [20])
+
 
 if __name__ == '__main__':
     unittest.main()

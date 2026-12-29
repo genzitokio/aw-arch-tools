@@ -108,6 +108,17 @@ class AfkInputBackdateTest(unittest.TestCase):
             (t0 + timedelta(seconds=3600), 0.0, 'not-afk', afk_mod.ACTIVE_PULSETIME),
         ])
 
+    def test_suspend_while_already_idle_bridges_sleep_gap(self):
+        watcher, sent = self._make_watcher()
+        t0 = datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc)
+
+        watcher.handle_tick(False, 1000.0, t0)
+        sent.clear()
+        watcher.handle_tick(False, 8200.0, t0 + timedelta(seconds=7200))
+        self.assertEqual(sent, [
+            (t0, 7200.0, 'afk', afk_mod.HEARTBEAT_PULSETIME),
+        ])
+
 
 class FocusAndCategoriesTest(unittest.TestCase):
     def _ev(self, start, secs, data):
@@ -121,9 +132,39 @@ class FocusAndCategoriesTest(unittest.TestCase):
         ]
         afk = [self._ev(start, 120, {'status': 'not-afk'})]
         out = daily.aggregate_proportional(wins, [], [], afk, start, start + timedelta(seconds=120))
-        self.assertEqual(out['by_project'], {'obsidian': 60, 'Other': 60})
+        self.assertEqual(out['by_project'], {'obsidian': 60, 'Distraction': 60})
         self.assertEqual(out['productive_seconds'], 60)
         self.assertEqual(out['distraction_seconds'], 60)
+
+    def test_chrome_localhost_title_file_url_and_case_insensitive_whitelist(self):
+        with (patch.object(daily, 'CHROME_HOST_PROJECT', {'localhost:5173': 'alpha'}),
+              patch.object(daily, 'CHROME_LOCALHOST_TITLE_PROJECT', [('beta-app', 'beta')]),
+              patch.object(daily, 'CHROME_URL_PREFIX_PROJECT', [('https://github.com/org/alpha', 'alpha')]),
+              patch.object(daily, 'DISTRACTION_DOMAINS', {'example.social'}),
+              patch.object(daily, 'DISTRACTION_WHITELIST', ['Mail.Example.Social', 'set theory'])):
+            self.assertEqual(daily.project_from_chrome('http://localhost:5173/app', 'Beta-App Dashboard'), 'beta')
+            self.assertEqual(daily.project_from_chrome('http://localhost:5173/app', 'Alpha UI'), 'alpha')
+            self.assertEqual(daily.project_from_chrome(f'file://{Path.home()}/gamma/doc.pdf', ''), 'gamma')
+            self.assertEqual(daily.project_from_chrome('https://github.com/org/alpha/pull/1', ''), 'alpha')
+            self.assertFalse(daily.is_distraction_url('https://mail.example.social/', 'Inbox'))
+            self.assertTrue(daily.is_distraction_url('https://example.social/feed', 'Feed'))
+            self.assertFalse(daily.is_distraction_url('https://example.social/video', 'Set Theory Lecture'))
+
+    def test_switches_ignore_micro_glances_and_same_project_app_flips(self):
+        start = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
+        blocks = [
+            {'start': start, 'end': start + timedelta(seconds=120), 'project': 'alpha',
+             'app': 'com.microsoft.VSCode', 'title': 'a', 'host': '', 'distraction': False, 'seconds': 120.0},
+            {'start': start + timedelta(seconds=120), 'end': start + timedelta(seconds=240), 'project': 'alpha',
+             'app': 'kitty', 'title': 'agy', 'host': '', 'distraction': False, 'seconds': 120.0},
+            {'start': start + timedelta(seconds=240), 'end': start + timedelta(seconds=248), 'project': 'beta',
+             'app': 'google-chrome', 'title': 'b', 'host': 'b.com', 'distraction': False, 'seconds': 8.0},
+            {'start': start + timedelta(seconds=248), 'end': start + timedelta(seconds=368), 'project': 'alpha',
+             'app': 'com.microsoft.VSCode', 'title': 'a', 'host': '', 'distraction': False, 'seconds': 120.0},
+        ]
+        focus = daily.compute_focus_metrics(blocks, active_seconds=368, productive_seconds=368)
+        self.assertEqual(focus['project_switches'], 0)
+        self.assertEqual(focus['app_switches'], 2)
 
     def test_deep_work_switches_and_distraction_triggers(self):
         start = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
@@ -176,7 +217,13 @@ class FocusAndCategoriesTest(unittest.TestCase):
                 tp.write_text('\n'.join([
                     json.dumps({'step_index': 0, 'type': 'USER_INPUT', 'created_at': t0, 'content': 'hi'}),
                     json.dumps({'step_index': 1, 'type': 'PLANNER_RESPONSE', 'created_at': t1,
-                                'input_tokens': in_t, 'cache_read_tokens': cache_t, 'output_tokens': out_t, 'tool_calls': []}),
+                                'model': 'model-x',
+                                'input_tokens': in_t, 'cache_read_tokens': cache_t, 'output_tokens': out_t,
+                                'tool_calls': [{'name': 'read_file'}]}),
+                    json.dumps({'step_index': 2, 'type': 'PLANNER_RESPONSE', 'created_at': t1,
+                                'model': 'model-x',
+                                'input_tokens': 0, 'cache_read_tokens': 0, 'output_tokens': 0,
+                                'tool_calls': []}),
                 ]) + '\n')
 
             with (patch.object(daily, 'ANTIGRAVITY_HOMES', [agy_root]),
@@ -184,9 +231,10 @@ class FocusAndCategoriesTest(unittest.TestCase):
                   patch.object(daily, 'CC_PROJECTS_DIRS', [])):
                 usage = daily.ai_usage_for_day(date(2026, 11, 29), active_seconds=3600)
 
-            # 120s root + 60s subagent = 180s total compute
             self.assertEqual(usage['total_compute_seconds'], 180)
             self.assertEqual(usage['subagent_sessions'], 1)
+            self.assertEqual(usage['tool_calls'], 2)
+            self.assertEqual(usage['by_model']['model-x']['tool_calls'], 2)
             self.assertEqual(usage['input_tokens'], 1500)
             self.assertEqual(usage['cache_read_tokens'], 7000)
             self.assertEqual(usage['output_tokens'], 300)

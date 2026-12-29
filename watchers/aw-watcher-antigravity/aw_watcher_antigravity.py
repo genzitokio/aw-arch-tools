@@ -52,6 +52,17 @@ def parse_workspace_uri(raw):
     return raw
 
 
+def _metadata_signature(root):
+    sig = []
+    for name in ('conversation_summaries.db', 'conversation_summaries.db-wal', 'history.jsonl'):
+        try:
+            st = (root / name).stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
 def load_root_metadata(root):
     """Read subagent flags and workspaces from conversation_summaries.db and history.jsonl.
 
@@ -63,11 +74,19 @@ def load_root_metadata(root):
     if db_path.exists():
         con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=2.0)
         try:
-            cur = con.execute(
-                'SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth '
-                'FROM conversation_summaries'
-            )
-            for cid, uris_raw, parent_id, depth in cur.fetchall():
+            cols = {row[1] for row in con.execute('PRAGMA table_info(conversation_summaries)').fetchall()}
+            has_ntl = 'non_top_level' in cols
+            has_spawner = 'spawner_conversation_id' in cols
+            select_cols = [
+                'conversation_id',
+                'workspace_uris',
+                'parent_conversation_id',
+                'nesting_depth',
+                'non_top_level' if has_ntl else '0',
+                'spawner_conversation_id' if has_spawner else "''",
+            ]
+            cur = con.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries")
+            for cid, uris_raw, parent_id, depth, non_top_level, spawner_id in cur.fetchall():
                 cwd = ''
                 if uris_raw:
                     try:
@@ -76,7 +95,12 @@ def load_root_metadata(root):
                             cwd = parse_workspace_uri(uris[0])
                     except json.JSONDecodeError:
                         pass
-                is_subagent = bool(parent_id) or int(depth or 0) > 0
+                is_subagent = (
+                    bool(parent_id)
+                    or int(depth or 0) > 0
+                    or bool(non_top_level)
+                    or bool(spawner_id)
+                )
                 meta[cid] = {'cwd': cwd, 'skip': is_subagent, 'from_db': True}
         finally:
             con.close()
@@ -112,8 +136,19 @@ def discover_transcripts():
         brain = root / 'brain'
         if not brain.is_dir():
             continue
-        for path in sorted(brain.glob('*/.system_generated/logs/transcript.jsonl')):
-            cid = path.parent.parent.parent.name
+        paths = []
+        try:
+            with os.scandir(brain) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    tp = Path(entry.path) / '.system_generated' / 'logs' / 'transcript.jsonl'
+                    if tp.is_file():
+                        paths.append((entry.name, tp))
+        except OSError:
+            continue
+        paths.sort(key=lambda pair: pair[0])
+        for cid, path in paths:
             found.append((root, cid, path))
     return found
 
@@ -133,12 +168,14 @@ def timestamp(raw):
     return datetime.fromisoformat(raw.replace('Z', '+00:00'))
 
 
-def _make_event(meta, turn):
+def _make_event(meta, turn, min_duration=0.0):
     start_dt = timestamp(turn['start'])
     end_dt = timestamp(turn['end'])
     duration = (end_dt - start_dt).total_seconds()
     if duration < 0:
         raise ValueError('Antigravity task ends before it starts')
+    if min_duration and duration < min_duration:
+        duration = min_duration
     key = meta['sessionId'] + ':' + str(turn['id'])
     return {
         'id': int.from_bytes(hashlib.sha256(key.encode()).digest()[:6], 'big'),
@@ -182,8 +219,9 @@ def consume(entry, record):
     if ts > end_dt:
         turn['end'] = ts.isoformat()
 
-    event = _make_event(entry['meta'], turn)
-    if kind == 'PLANNER_RESPONSE' and not has_tools:
+    completed = kind == 'PLANNER_RESPONSE' and not has_tools
+    event = _make_event(entry['meta'], turn, min_duration=1.0 if completed else 0.0)
+    if completed:
         entry.pop('turn', None)
     return event
 
@@ -382,6 +420,7 @@ def main():
     ensure_bucket(wait=not args.once)
     items = []
     discovered_at = 0
+    meta_cache = {}
     while not stop:
         failures = []
         changed = False
@@ -390,12 +429,19 @@ def main():
             discovered_at = time.monotonic()
         meta_by_root = {}
         for root in ROOTS:
+            sig = _metadata_signature(root)
+            cached = meta_cache.get(root)
+            if cached is not None and cached[0] == sig:
+                meta_by_root[root] = cached[1]
+                continue
             try:
-                meta_by_root[root] = load_root_metadata(root)
+                loaded = load_root_metadata(root)
+                meta_cache[root] = (sig, loaded)
+                meta_by_root[root] = loaded
             except Exception as exc:
                 failures.append(f'{root.name}:metadata')
                 log.error('metadata %s: %s', root, exc)
-                meta_by_root[root] = {}
+                meta_by_root[root] = cached[1] if cached is not None else {}
 
         now = time.time()
         for root, cid, path in items:

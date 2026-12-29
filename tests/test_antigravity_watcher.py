@@ -116,6 +116,35 @@ class AntigravityWatcherTest(unittest.TestCase):
             self.assertFalse(meta['root-empty']['skip'])
             self.assertTrue(meta['sub-1']['skip'])
 
+    def test_workflow_non_top_level_and_spawner_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / 'conversation_summaries.db'
+            con = sqlite3.connect(db)
+            con.execute(
+                'CREATE TABLE conversation_summaries ('
+                'conversation_id TEXT PRIMARY KEY, '
+                'workspace_uris TEXT NOT NULL DEFAULT "[]", '
+                'parent_conversation_id TEXT NOT NULL DEFAULT "", '
+                'nesting_depth INTEGER NOT NULL DEFAULT 0, '
+                'non_top_level NUMERIC NOT NULL DEFAULT 0, '
+                'spawner_conversation_id TEXT NOT NULL DEFAULT "")'
+            )
+            con.executemany(
+                'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)',
+                [
+                    ('top-1', '["file:///work/u/proj"]', '', 0, 0, ''),
+                    ('wf-ntl', '["file:///work/u/proj"]', '', 0, 1, ''),
+                    ('wf-spawner', '["file:///work/u/proj"]', '', 0, 0, 'top-1'),
+                ],
+            )
+            con.commit()
+            con.close()
+            meta = w.load_root_metadata(root)
+            self.assertFalse(meta['top-1']['skip'])
+            self.assertTrue(meta['wf-ntl']['skip'])
+            self.assertTrue(meta['wf-spawner']['skip'])
+
     def test_partial_line_and_replay_have_same_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'transcript.jsonl'

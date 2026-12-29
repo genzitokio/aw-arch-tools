@@ -29,7 +29,7 @@ def build_period_summary(days: list[date]) -> dict:
     daily_rows: list[dict] = []
     tot_active = tot_prod = tot_dist = tot_deep = tot_deep_blocks = 0
     tot_switches = 0
-    tot_ai_compute = tot_ai_tokens = tot_ai_turns = tot_ai_subs = 0
+    tot_ai_compute = tot_ai_tokens = tot_ai_turns = tot_ai_tools = tot_ai_subs = 0
     tot_commits = 0
     longest_focus = 0
     focus_scores: list[int] = []
@@ -41,6 +41,9 @@ def build_period_summary(days: list[date]) -> dict:
     agent_compute: Counter = Counter()
     agent_tokens: Counter = Counter()
     agent_turns: Counter = Counter()
+    model_tokens: Counter = Counter()
+    model_turns: Counter = Counter()
+    model_tools: Counter = Counter()
     hour_prod: Counter = Counter()
     hour_dist: Counter = Counter()
     trig_counts: Counter = Counter()
@@ -82,6 +85,7 @@ def build_period_summary(days: list[date]) -> dict:
         tot_ai_compute += ai["total_compute_seconds"]
         tot_ai_tokens += ai["total_tokens"]
         tot_ai_turns += ai["turns"]
+        tot_ai_tools += ai.get("tool_calls", 0)
         tot_ai_subs += ai["subagent_sessions"]
 
         proj_secs += agg["by_project"]
@@ -92,6 +96,10 @@ def build_period_summary(days: list[date]) -> dict:
         for pr, st in ai["by_project"].items():
             proj_ai_secs[pr] += st["compute_seconds"]
             proj_ai_tokens[pr] += st["total_tokens"]
+        for mname, mst in (ai.get("by_model") or {}).items():
+            model_tokens[mname] += mst["total_tokens"]
+            model_turns[mname] += mst["turns"]
+            model_tools[mname] += mst["tool_calls"]
 
         for b in agg["blocks"]:
             h = b["start"].astimezone(dmod.LOCAL_TZ).hour
@@ -107,7 +115,7 @@ def build_period_summary(days: list[date]) -> dict:
 
         top_proj = ""
         for p, s in agg["by_project"].most_common():
-            if p != "Other":
+            if p not in ("Other", "Distraction"):
                 top_proj = f"{p} {fmt_dur(s)}"
                 break
         if not top_proj and agg["by_project"]:
@@ -172,6 +180,16 @@ def build_period_summary(days: list[date]) -> dict:
         for ag, _ in agent_compute.most_common()
     ]
 
+    models = [
+        {
+            "name": mname,
+            "turns": model_turns[mname],
+            "tool_calls": model_tools[mname],
+            "total_tokens": model_tokens[mname],
+        }
+        for mname, _ in model_tokens.most_common()
+    ]
+
     return {
         "start_date": days[0].isoformat(),
         "end_date": days[-1].isoformat(),
@@ -190,12 +208,14 @@ def build_period_summary(days: list[date]) -> dict:
             "ai_leverage": leverage,
             "ai_tokens": tot_ai_tokens,
             "ai_turns": tot_ai_turns,
+            "ai_tool_calls": tot_ai_tools,
             "ai_subagent_sessions": tot_ai_subs,
             "commits": tot_commits,
         },
         "days": daily_rows,
         "projects": projects,
         "agents": agents,
+        "models": models,
         "hourly": hourly,
         "distraction_triggers": triggers,
     }
@@ -256,7 +276,7 @@ def render_weekly(summary: dict) -> str:
         total_p = sum(p["seconds"] for p in summary["projects"])
         for p in summary["projects"][:12]:
             frac = p["seconds"] / total_p if total_p else 0
-            color = C.gray if p["name"] == "Other" else C.green
+            color = C.red if p["name"] == "Distraction" else (C.gray if p["name"] == "Other" else C.green)
             extras = []
             if p["commits"]:
                 extras.append(f"git {p['commits']}")
@@ -269,13 +289,18 @@ def render_weekly(summary: dict) -> str:
             )
         lines.append("")
 
-    # Agents
+    # Agents & Models
     if summary["agents"]:
         lines.append(f"{C.bold}=== ai agents ==={C.reset}")
         for ag in summary["agents"]:
             lines.append(
                 f"  {ag['name']:<14} {fmt_dur(ag['compute_seconds']):>7}  "
                 f"turns {ag['turns']:<5}  tokens {fmt_tokens(ag['total_tokens'])}"
+            )
+        for m in (summary.get("models") or [])[:6]:
+            lines.append(
+                f"    model {m['name']:<28}  turns {m['turns']:<5}  tools {m['tool_calls']:<6}  "
+                f"tokens {fmt_tokens(m['total_tokens'])}"
             )
         lines.append("")
 

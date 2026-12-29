@@ -6,6 +6,7 @@ Subagents are excluded. Stable event IDs make retries and crash replay idempoten
 The first run imports recently modified rollouts; older files are seeded at EOF.
 """
 import argparse
+from contextlib import contextmanager
 import copy
 from datetime import datetime, timezone
 import fcntl
@@ -16,9 +17,17 @@ import os
 from pathlib import Path
 import signal
 import socket
+import subprocess
 import time
 import urllib.error
 import urllib.request
+
+try:
+    from compression import zstd as _stdlib_zstd
+except ImportError:
+    _stdlib_zstd = None
+
+MAX_TURN_IDLE_GAP = 1800  # seconds: do not stretch an unclosed turn across >30m idle gaps
 
 log = logging.getLogger('aw-watcher-codex')
 BUCKET = 'aw-watcher-codex_' + socket.gethostname()
@@ -40,15 +49,62 @@ ROOTS = session_roots()
 STATE = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'aw-watcher-codex'
 
 
+def _is_zst(path):
+    return path.name.endswith('.jsonl.zst')
+
+
+def _rollout_stem(path):
+    name = path.name
+    if name.endswith('.jsonl.zst'):
+        return name[:-len('.jsonl.zst')]
+    if name.endswith('.jsonl'):
+        return name[:-len('.jsonl')]
+    return name
+
+
+@contextmanager
+def _open_rollout_stream(path):
+    if not _is_zst(path):
+        with path.open('rb') as stream:
+            yield stream
+        return
+    if _stdlib_zstd is not None:
+        with _stdlib_zstd.open(path, 'rb') as stream:
+            yield stream
+        return
+    proc = subprocess.Popen(
+        ['zstd', '-dc', '--', str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert proc.stdout is not None
+        yield proc.stdout
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait()
+
+
 def discover_rollouts(include_archives=False):
-    paths = set()
+    by_key = {}
     for root in ROOTS:
+        candidates = []
         if include_archives:
-            paths.update(root.rglob('*.jsonl'))
-            paths.update((root.parent / 'archived_sessions').glob('*.jsonl'))
+            candidates.extend(root.rglob('*.jsonl'))
+            candidates.extend(root.rglob('*.jsonl.zst'))
+            arch = root.parent / 'archived_sessions'
+            candidates.extend(arch.glob('*.jsonl'))
+            candidates.extend(arch.glob('*.jsonl.zst'))
         else:
-            paths.update(root.glob('*/*/*/*.jsonl'))
-    return sorted(paths)
+            candidates.extend(root.glob('*/*/*/*.jsonl'))
+            candidates.extend(root.glob('*/*/*/*.jsonl.zst'))
+        for path in candidates:
+            key = (path.parent, _rollout_stem(path))
+            prev = by_key.get(key)
+            if prev is None or (_is_zst(prev) and not _is_zst(path)):
+                by_key[key] = path
+    return sorted(by_key.values())
 
 
 def request(path, data=None):
@@ -96,8 +152,8 @@ def consume(entry, record):
             entry.pop('turn', None)
             entry['synthetic_turns_skipped'] = entry.get('synthetic_turns_skipped', 0) + 1
             return None
-        entry['turn'] = {'id': turn_id,
-                         'start': timestamp(payload.get('started_at') or ts).isoformat()}
+        start_iso = timestamp(payload.get('started_at') or ts).isoformat()
+        entry['turn'] = {'id': turn_id, 'start': start_iso, 'last': start_iso}
     turn = entry.get('turn')
     if not turn:
         return None
@@ -110,7 +166,14 @@ def consume(entry, record):
         return None
     if event_type == 'task_complete':
         ts = payload.get('completed_at') or ts
-    duration = (timestamp(ts) - timestamp(turn['start'])).total_seconds()
+    ts_dt = timestamp(ts)
+    last_dt = timestamp(turn.get('last') or turn['start'])
+    if event_type != 'task_started' and (ts_dt - last_dt).total_seconds() > MAX_TURN_IDLE_GAP:
+        entry.pop('turn', None)
+        return None
+    if ts_dt > last_dt:
+        turn['last'] = ts_dt.isoformat()
+    duration = (ts_dt - timestamp(turn['start'])).total_seconds()
     if duration < 0:
         raise ValueError('Codex task ends before it starts')
     key = entry['meta']['sessionId'] + ':' + str(turn['id'])
@@ -124,6 +187,18 @@ def consume(entry, record):
 
 def read_tail(path, entry):
     events = {}
+    if _is_zst(path):
+        with _open_rollout_stream(path) as stream:
+            for line in stream:
+                if not line or not line.endswith(b'\n'):
+                    break
+                if not line.strip(b'\x00 \t\r\n'):
+                    continue
+                record = json.loads(line)
+                event = consume(entry, record)
+                if event:
+                    events[event['id']] = event
+        return list(events.values())
     with path.open('rb') as stream:
         stream.seek(entry.get('offset', 0))
         while True:
@@ -146,10 +221,17 @@ def read_updates(path, st, entry):
     """Parse new records for a rollout; replay from zero on a stale offset."""
     candidate = copy.deepcopy(entry)
     if not entry and st.st_mtime < time.time() - 86400:
-        with path.open('rb') as stream:
-            consume(candidate, json.loads(stream.readline()))
+        with _open_rollout_stream(path) as stream:
+            first_line = stream.readline()
+            if first_line:
+                consume(candidate, json.loads(first_line))
         candidate['offset'] = st.st_size
         return candidate, []
+    if _is_zst(path):
+        candidate = {}
+        events = read_tail(path, candidate)
+        candidate['offset'] = st.st_size
+        return candidate, events
     if st.st_size < candidate.get('offset', 0):
         candidate = {}  # truncated/replaced rollout: stable IDs absorb replay
     try:
