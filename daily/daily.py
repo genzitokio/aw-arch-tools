@@ -355,9 +355,6 @@ def intersect_duration(ev_start: datetime, ev_end: datetime,
 
 CWD_CONTAINERS = {
     "dev",
-    "maga-ml",
-    "build-hermes",
-    "Projects/maga-ml",
     "Projects",
     "Downloads",
     ".local/share",

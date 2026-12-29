@@ -3,7 +3,7 @@
 
 Checks envelope fields, payload schema, enum values, and liveness for
 each configured bucket. Exits 1 on any violation when --exit-nonzero is
-passed (used by alerting/aw-health-check.sh).
+passed (used by systemd health-check timers).
 
 Liveness note: age is measured from the END of the latest event
 (timestamp + duration), not from timestamp. AW watchers emit long-lived

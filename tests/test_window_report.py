@@ -117,8 +117,16 @@ class WindowAccountingTest(unittest.TestCase):
 
     def test_relocated_projects_and_worktree_share_project_name(self):
         home = str(Path.home())
-        self.assertEqual(report.project_from_cwd(home + "/Projects/flov"), "flov")
-        self.assertEqual(report.project_from_cwd(home + "/Projects/maga-ml/mood-diary"), "mood-diary")
+        self.assertEqual(report.project_from_cwd(home + "/Projects/alpha"), "alpha")
+        with patch.object(
+            report,
+            "CWD_CONTAINERS",
+            report.CWD_CONTAINERS | {"Projects/nested"},
+        ):
+            self.assertEqual(
+                report.project_from_cwd(home + "/Projects/nested/beta"),
+                "beta",
+            )
         self.assertEqual(
             report.project_from_cwd(home + "/worktrees/work-app/feature-branch"),
             "work-app",

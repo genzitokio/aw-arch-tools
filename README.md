@@ -91,9 +91,9 @@ Bucket names are always `<watcher>_<hostname>`, where the hostname comes from
 
 ## Requirements
 
-- **ActivityWatch** running locally — `aw-server` or `aw-server-rust` on
+- **ActivityWatch** running locally - `aw-server` or `aw-server-rust` on
   `localhost:5600`. (`aw-server-rust` recommended; see the bug notes in
-  [`CLAUDE.md`](CLAUDE.md).)
+  [`AGENTS.md`](AGENTS.md).)
 - **Python 3.11+** (the watchers use stdlib `tomllib`; `daily` uses modern
   typing).
 - Python deps: `pip install -r requirements.txt`
@@ -172,9 +172,9 @@ Two files are **yours** and start from examples/defaults:
 
 ---
 
-## Working on this repo with Claude Code
+## Working on this repo with AI coding agents
 
-There's a [`CLAUDE.md`](CLAUDE.md) at the root — a sanitized guide describing
+There's an [`AGENTS.md`](AGENTS.md) at the root - a sanitized guide describing
 the architecture, the design decisions that are settled (and shouldn't be
 relitigated), the known upstream aw-server bugs and our workarounds, and the
 gotchas of touching a live tracking stack. If you fork this and hack on it with
